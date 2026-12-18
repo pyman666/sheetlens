@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "layout": "long",
+  "sheet": "出库明细",
+  "header_row": 2,
+  "date_key": "date",
+  "date_format": "%Y-%m-%d",
+  "description": "Synthetic monthly material issue report.",
+  "fields": [
+    {"key": "partNo", "column": "零件号", "label": "物料编号", "required": true},
+    {"key": "date", "column": "日期", "label": "日期", "required": true},
+    {"key": "qty", "column": "数量", "label": "数量", "required": true},
+    {"key": "note", "column": "备注", "label": "备注", "required": false}
+  ]
+}

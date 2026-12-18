@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "layout": "wide",
+  "sheet": "需求",
+  "header_row": 1,
+  "var_pattern": "^20\\d{2}-\\d{2}-\\d{2}$",
+  "read_hidden": false,
+  "description": "Synthetic daily demand matrix.",
+  "fields": [
+    {"key": "partNo", "column": "零件号", "label": "物料编号", "required": true},
+    {"key": "description", "column": "说明", "label": "说明", "required": false}
+  ]
+}
