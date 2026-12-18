@@ -374,9 +374,64 @@ uv run python examples/make_demo.py
 
 ---
 
-## Maintenance note
+## CI and releases
 
-This public repository is published from its canonical source through GitHub
-Actions. Direct edits here may be overwritten; changes are expected to land in
-the source repository and flow through the publishing workflow. The demo data
-and tests are synthetic.
+This repository is the **single source of truth** for `sheetlens`. The private
+monorepo stays the source of truth for its private packages; it consumes
+`sheetlens` as a normal dependency.
+
+- `.github/workflows/ci.yml` runs Ruff and pytest on pushes and pull requests.
+- `.github/workflows/publish.yml` runs on version tags, checks that the tag
+  matches `pyproject.toml`, runs tests, builds, and publishes to PyPI through
+  [Trusted Publishing](https://docs.pypi.org/trusted-publishers/).
+
+### One-time PyPI setup
+
+1. Create/verify a PyPI account and enable 2FA.
+2. On PyPI, go to **Publishing** -> **Add a new pending publisher**:
+   - project name: `sheetlens`
+   - owner: `pyman666`
+   - repository: `sheetlens`
+   - workflow: `publish.yml`
+   - environment: `pypi`
+3. On GitHub, open **Settings** -> **Environments** and create `pypi`.
+
+No PyPI API token is stored in GitHub. The workflow uses OIDC.
+
+### Releasing
+
+```bash
+# 1. bump pyproject.toml and src/sheetlens/__init__.py to the same version
+# 2. verify locally
+uv run pytest
+uv run ruff check .
+# 3. commit, then tag and push
+git add -A
+git commit -m "Release 0.1.0"
+git tag -a 0.1.0 -m "sheetlens 0.1.0"
+git push origin main --tags
+```
+
+The tag must be `0.1.0` or `v0.1.0`; the workflow rejects a tag that does not
+match the package version.
+
+### Consuming from the private framework
+
+Pin the published version:
+
+```toml
+dependencies = [
+    "sheetlens==0.1.0",
+]
+```
+
+If public PyPI is temporarily unavailable, the fallback is a pinned Git tag:
+
+```toml
+dependencies = [
+    "sheetlens @ git+https://github.com/pyman666/sheetlens.git@0.1.0",
+]
+```
+
+Do not maintain a second copy of the library in the monorepo. Demo data and
+tests in this repository are synthetic.
