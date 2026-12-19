@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from sheetlens import FileConfigStore, parse_spec
@@ -69,3 +71,52 @@ def test_file_config_store_validation_and_errors(tmp_path):
     assert len(store.list("client-a")) == 1
     assert len(store.list("client-b")) == 1
     assert parse_spec(store.list("client-b")[0].spec).layout == "wide"
+
+
+def test_file_config_store_activation_switches_pointer_without_rewriting_records(tmp_path):
+    root = tmp_path / "configs"
+    store = FileConfigStore(root)
+    client = "demo/client"
+    store.save(client, long_spec())
+    store.save(client, wide_spec())
+    client_dir = next(root.iterdir())
+    first_path = client_dir / "v0001.json"
+    first_bytes = first_path.read_bytes()
+    assert not (client_dir / "active.json").exists()
+
+    activated = store.activate(client, 1)
+    assert activated.version == 1
+    assert activated.status == "active"
+    assert first_path.read_bytes() == first_bytes
+    assert store.load(client).version == 1
+    assert store.load(client, version=2).status == "pending"
+
+    second = store.activate(client, 2)
+    assert second.version == 2
+    assert second.status == "active"
+    assert first_path.read_bytes() == first_bytes
+    assert store.load(client).version == 2
+    assert store.load(client, version=1).status == "retired"
+    assert [record.status for record in store.list(client)] == ["retired", "active"]
+
+    pointer = json.loads((client_dir / "active.json").read_text(encoding="utf-8"))
+    assert pointer == {"version": 2, "history": [1, 2]}
+
+
+def test_file_config_store_rejects_invalid_versions_and_corrupt_records(tmp_path):
+    root = tmp_path / "configs"
+    store = FileConfigStore(root)
+    store.save("demo", long_spec())
+    with pytest.raises(ValueError, match="positive integer"):
+        store.activate("demo", 0)
+    with pytest.raises(ValueError, match="positive integer"):
+        store.activate("demo", True)
+    with pytest.raises(ValueError, match="positive integer"):
+        store.load("demo", version=True)
+    with pytest.raises(KeyError):
+        store.activate("demo", 2)
+
+    client_dir = next(root.iterdir())
+    (client_dir / "v9999.json").write_text("{broken", encoding="utf-8")
+    assert store.load("demo", version=9999) is None
+    assert [record.version for record in store.list("demo")] == [1]

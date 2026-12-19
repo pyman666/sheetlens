@@ -9,6 +9,7 @@ from sheetlens import (
     ExcelConfig,
     ExtractionFailure,
     FieldBinding,
+    HeaderConfig,
     WideConfigOverride,
     WideExcelConfig,
     WideSpec,
@@ -216,9 +217,85 @@ def test_wide_config_validation():
         WideExcelConfig(**base, var_header_rows=[])
     with pytest.raises(ValueError, match="var_header_rows elements"):
         WideExcelConfig(**base, var_header_rows=[0])
+    with pytest.raises(ValueError, match="must not be blank"):
+        WideExcelConfig(**base, var_name="  ")
     with pytest.raises(ValueError, match="sheet index"):
         WideExcelConfig(**base, sheet=0)
     with pytest.raises(ValueError, match="sheet name"):
         WideExcelConfig(**base, sheet="   ")
     with pytest.raises(ValueError, match="label"):
         WideExcelConfig(**base, label="  ")
+
+
+def test_wide_override_id_rename_collision_and_unknown_keys():
+    config = compile_config("demo-wide", wide_spec())
+    with pytest.raises(ValueError, match="multiple columns"):
+        apply_wide_override(
+            config,
+            WideConfigOverride(
+                reason="collapse both ids into one name",
+                id_rename={"零件号": "说明", "说明": "说明"},
+            ),
+        )
+    with pytest.raises(ValueError, match="unknown keys"):
+        apply_wide_override(
+            config,
+            WideConfigOverride(reason="stale rename", id_rename={"不存在": "x"}),
+        )
+    with pytest.raises(ValueError, match="empty column name"):
+        apply_wide_override(
+            config,
+            WideConfigOverride(reason="blank rename", id_rename={"零件号": "  "}),
+        )
+    with pytest.raises(ValueError, match="at least one effective field"):
+        apply_wide_override(
+            config,
+            WideConfigOverride(reason="no-op rename", id_rename={"零件号": "零件号"}),
+        )
+
+
+def test_wide_override_filters_and_header_blocks_are_validated():
+    config = compile_config("demo-wide", wide_spec())
+    updated = apply_wide_override(
+        config,
+        WideConfigOverride(
+            reason="add block header and marker filters",
+            header_row=2,
+            header_rows=2,
+            block={"g": 1, "h": 2},
+            col_filter_blocks=[{"refer_index": 1, "refer_name": "keep"}],
+            row_filter_blocks=[{"refer_index": 1, "refer_name": "skip"}],
+        ),
+    )
+    header = updated.excel_config.header_config
+    assert (header.row, header.rows, header.block) == (2, 2, {"g": 1, "h": 2})
+    assert updated.excel_config.col_filter.blocks is not None
+    assert updated.excel_config.col_filter.blocks[0].refer_name == "keep"
+    assert updated.excel_config.row_filter.blocks is not None
+    assert updated.excel_config.row_filter.blocks[0].refer_name == "skip"
+
+    with pytest.raises(ValueError):
+        WideConfigOverride(reason="negative bound", col_filter_before=-1)
+    with pytest.raises(ValueError):
+        WideConfigOverride(reason="bool bound", row_filter_after=True)
+    with pytest.raises(ValueError):
+        WideConfigOverride(reason="bad block marker", col_filter_blocks=[{"refer_index": 0, "refer_name": "x"}])
+    with pytest.raises(ValueError):
+        WideConfigOverride(reason="empty rows", var_header_rows=[])
+
+
+def test_wide_id_output_name_colliding_with_dynamic_header_keeps_values():
+    wb = Workbook()
+    ws = wb.active
+    ws.append(["零件号", "foo"])
+    ws.append(["P1", 9])
+    config = WideExcelConfig(
+        label="collision",
+        id_map={"零件号": "foo"},
+        excel_config=ExcelConfig(header_config=HeaderConfig(rows=1, row=1)),
+        var_pattern=r"^foo$",
+    )
+    result = extract_wide(to_bytes(wb), config)
+    assert result.rows == [
+        {"foo": "P1", "data": [{"date": "foo", "qty": 9}]}
+    ]

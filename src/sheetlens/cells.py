@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from datetime import date, datetime
 from typing import Any
 
@@ -51,10 +52,11 @@ def to_number(value: object) -> int | float | None:
     if isinstance(value, bool):
         return int(value)
     if isinstance(value, (int, float)):
-        if isinstance(value, float) and value != value:
-            return None
-        if isinstance(value, float) and value.is_integer():
-            return int(value)
+        if isinstance(value, float):
+            if not math.isfinite(value):
+                return None
+            if value.is_integer():
+                return int(value)
         return value
     if isinstance(value, str):
         text = value.strip().replace(",", "")
@@ -64,9 +66,10 @@ def to_number(value: object) -> int | float | None:
             return int(text)
         except ValueError:
             try:
-                return float(text)
+                parsed = float(text)
             except ValueError:
                 return None
+            return parsed if math.isfinite(parsed) else None
     return None
 
 
@@ -78,7 +81,7 @@ def to_id_value(value: object) -> object:
     if is_nullish(value) or isinstance(value, bool):
         return None
     if isinstance(value, float):
-        if value != value:
+        if not math.isfinite(value):
             return None
         if value.is_integer():
             return str(int(value))

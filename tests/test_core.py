@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 
 import numpy as np
+import pytest
 from openpyxl import Workbook
 from openpyxl.styles import PatternFill
 
@@ -89,6 +90,43 @@ def test_filter_config_skip_and_use_modes():
     matrix_use = PyExcel(xl, config=config_use).matrix
     assert matrix_use.shape == (1, 1)
     assert matrix_use[0].tolist() == ["keep"]
+
+
+def test_filter_config_rejects_non_positive_and_out_of_range_bounds():
+    with pytest.raises(ValueError):
+        FilterConfig(axis="row", positions=[0])
+    with pytest.raises(ValueError):
+        FilterConfig(axis="row", positions=[True])
+    with pytest.raises(ValueError):
+        FilterConfig(axis="row", before=-1)
+    with pytest.raises(ValueError):
+        FilterBlock(refer_index=0, refer_name="x")
+    with pytest.raises(ValueError, match="refer_name"):
+        FilterBlock(refer_index=1, refer_name="  ")
+    with pytest.raises(ValueError):
+        HeaderConfig(rows=True)
+    with pytest.raises(ValueError, match="dimension names"):
+        HeaderConfig(block={"  ": 1})
+
+    wb = Workbook()
+    ws = wb.active
+    ws.append(["id", "note", "skipme"])
+    ws.append(["P1", "x", "skipme"])
+    ws.append(["P2", "y", "keep"])
+    xl = PyXL(io.BytesIO(to_bytes(wb)), sheet=1)
+
+    with pytest.raises(ValueError, match=r"row filter positions out of range 1\.\.3"):
+        FilterConfig(axis="row", positions=[4]).indices(xl)
+    with pytest.raises(ValueError, match=r"column filter positions out of range 1\.\.3"):
+        FilterConfig(axis="column", positions=[4]).indices(xl)
+    with pytest.raises(ValueError, match=r"row filter marker row/column 4 is out of range 1\.\.3"):
+        FilterConfig(
+            axis="row", blocks=[FilterBlock(refer_index=4, refer_name="x")]
+        ).indices(xl)
+    with pytest.raises(ValueError, match=r"column filter marker row/column 4 is out of range 1\.\.3"):
+        FilterConfig(
+            axis="column", blocks=[FilterBlock(refer_index=4, refer_name="x")]
+        ).indices(xl)
 
 
 def test_row_fill_rgb_reads_column_b():

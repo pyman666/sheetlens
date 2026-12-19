@@ -93,6 +93,46 @@ def test_long_config_validation():
         LongExcelConfig({"a": "date", "b": "date"}, "a", "%Y-%m-%d")
 
 
+def test_long_override_rejects_rename_collisions_unknown_columns_and_noops():
+    config = LongExcelConfig(
+        column_map={"日期": "date", "数量": "qty"},
+        date_column="日期",
+        target_date_format="%Y-%m-%d",
+    )
+    with pytest.raises(ValueError, match="multiple columns"):
+        apply_long_override(
+            config,
+            LongConfigOverride(reason="collision", column_rename={"日期": "数量"}),
+        )
+    with pytest.raises(ValueError, match="unknown keys"):
+        apply_long_override(
+            config,
+            LongConfigOverride(reason="stale", column_rename={"不存在": "x"}),
+        )
+    with pytest.raises(ValueError, match="empty column name"):
+        apply_long_override(
+            config,
+            LongConfigOverride(reason="blank", column_rename={"日期": "  "}),
+        )
+    with pytest.raises(ValueError, match="at least one effective field"):
+        apply_long_override(
+            config,
+            LongConfigOverride(reason="same header", header_row=1),
+        )
+    with pytest.raises(ValueError, match="at least one effective field"):
+        apply_long_override(
+            config,
+            LongConfigOverride(reason="same rename", column_rename={"日期": "日期"}),
+        )
+
+    renamed = apply_long_override(
+        config,
+        LongConfigOverride(reason="qty column renamed", column_rename={"数量": "业务数量"}),
+    )
+    assert list(renamed.column_map) == ["日期", "业务数量"]
+    assert renamed.date_column == "日期"
+
+
 def test_long_unparseable_dates_raise_extraction_failure():
     wb = Workbook()
     ws = wb.active

@@ -9,11 +9,12 @@ from __future__ import annotations
 
 import io
 from dataclasses import dataclass, field, replace
-from typing import Any
+from typing import Annotated, Any
 
 import pandas as pd
 from pydantic import Field
 
+from ._mapping import rename_mapping, validate_mapping
 from .cells import clean_cell
 from .dates import NormalizeReport, normalize_column
 from .errors import ExtractionFailure, WorkbookReadError
@@ -24,9 +25,8 @@ from .overrides import ConfigOverride
 class LongConfigOverride(ConfigOverride):
     """Structural delta for a long-table config: header row and/or column renames."""
 
-    header_row: int | None = Field(
+    header_row: Annotated[int, Field(strict=True, ge=1)] | None = Field(
         None,
-        ge=1,
         description="1-based row containing the real header (overrides config.header_row)",
     )
     column_rename: dict[str, str] | None = Field(
@@ -62,24 +62,33 @@ class LongExcelConfig:
     def __post_init__(self) -> None:
         if not self.label.strip():
             raise ValueError("label must not be empty")
-        if not self.column_map:
-            raise ValueError("column_map must not be empty")
+        validate_mapping(self.column_map, what="column_map")
+        if not self.target_date_format.strip():
+            raise ValueError("target_date_format must not be empty")
         if self.date_column not in self.column_map:
             raise ValueError(f"date_column={self.date_column!r} must be a key of column_map")
         if "usecols" in self.pd_kwargs:
             raise ValueError("pd_kwargs must not contain usecols (derived from column_map keys)")
-        if "header" in self.pd_kwargs and not (
-            isinstance(self.pd_kwargs["header"], int) and self.pd_kwargs["header"] >= 0
+        header = self.pd_kwargs.get("header")
+        if "header" in self.pd_kwargs and (
+            isinstance(header, bool) or not isinstance(header, int) or header < 0
         ):
             raise ValueError(
                 "pd_kwargs['header'] must be a pandas 0-based header row (int >= 0), "
-                f"got {self.pd_kwargs['header']!r}"
+                f"got {header!r}"
             )
-        if "sheet_name" in self.pd_kwargs and not isinstance(self.pd_kwargs["sheet_name"], (int, str)):
-            raise ValueError(
-                "pd_kwargs['sheet_name'] must be a 0-based int or a sheet name, "
-                f"got {self.pd_kwargs['sheet_name']!r}"
-            )
+        sheet_name = self.pd_kwargs.get("sheet_name")
+        if "sheet_name" in self.pd_kwargs:
+            valid_sheet_name = (
+                isinstance(sheet_name, int)
+                and not isinstance(sheet_name, bool)
+                and sheet_name >= 0
+            ) or (isinstance(sheet_name, str) and bool(sheet_name.strip()))
+            if not valid_sheet_name:
+                raise ValueError(
+                    "pd_kwargs['sheet_name'] must be a 0-based int or a non-empty sheet name, "
+                    f"got {sheet_name!r}"
+                )
         values = list(self.column_map.values())
         if len(values) != len(set(values)):
             raise ValueError("column_map contains duplicate output field names")
@@ -105,16 +114,21 @@ def apply_long_override(config: LongExcelConfig, override: ConfigOverride) -> Lo
         raise ValueError("LongConfigOverride must provide header_row or column_rename")
 
     kw: dict[str, Any] = {}
-    if override.header_row is not None:
+    header_changed = (
+        override.header_row is not None and override.header_row != config.header_row
+    )
+    if header_changed:
         kw["pd_kwargs"] = {**config.pd_kwargs, "header": override.header_row - 1}
+    rename_changed = False
     if override.column_rename is not None:
-        rename = dict(override.column_rename or {})
-        new_map: dict[str, str] = {}
-        for expected, json_field in config.column_map.items():
-            actual = rename.get(expected, expected)
-            new_map[actual] = json_field
-        kw["column_map"] = new_map
-        kw["date_column"] = rename.get(config.date_column, config.date_column)
+        rename = dict(override.column_rename)
+        new_map = rename_mapping(config.column_map, rename, what="column_map")
+        rename_changed = new_map != config.column_map
+        if rename_changed:
+            kw["column_map"] = new_map
+            kw["date_column"] = rename.get(config.date_column, config.date_column)
+    if not (header_changed or rename_changed):
+        raise ValueError("LongConfigOverride must change at least one effective field")
     return replace(config, **kw)
 
 

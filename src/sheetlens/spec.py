@@ -36,6 +36,8 @@ _RESERVED_KEYS = {
     "fields",
 }
 _MAX_FIELDS = 64
+_PositiveInt = Annotated[int, Field(strict=True, ge=1)]
+_DataStartRow = Annotated[int, Field(strict=True, ge=2)]
 
 
 def check_label(label: str) -> str:
@@ -57,7 +59,9 @@ class FieldBinding(BaseModel):
     key: str = Field(..., min_length=1, max_length=64, description="Output JSON field key")
     column: str = Field(..., min_length=1, max_length=128, description="Excel column header")
     label: str | None = Field(None, max_length=64, description="Optional display label")
-    required: bool = Field(True, description="Whether an empty value is a preview error")
+    required: bool = Field(
+        True, strict=True, description="Whether an empty value is a preview error"
+    )
 
     @field_validator("key", "column", "label", mode="before")
     @classmethod
@@ -83,8 +87,6 @@ def validate_fields(
         raise ValueError("Output field keys must be unique")
     if len(columns) != len(set(columns)):
         raise ValueError("Excel column names must be unique")
-    if len(fields) != len({field.key for field in fields}):
-        raise ValueError("Output field keys must be unique")
 
     for field in fields:
         if not _KEY_PATTERN.fullmatch(field.key):
@@ -106,7 +108,9 @@ class _SpecBase(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     version: Literal[1] = 1
-    sheet: int | str = Field(1, description="Sheet name or 1-based sheet index")
+    sheet: Annotated[int, Field(strict=True)] | str = Field(
+        1, description="Sheet name or 1-based sheet index"
+    )
     fields: list[FieldBinding] = Field(..., min_length=1, max_length=_MAX_FIELDS)
     description: str = Field("", max_length=1000, description="Business meaning of the report")
     notes: str = Field("", max_length=1000, description="Optional notes for config repair")
@@ -132,7 +136,7 @@ class LongSpec(_SpecBase):
     """Declarative spec for a long table (one record per row)."""
 
     layout: Literal["long"] = "long"
-    header_row: int = Field(1, ge=1, description="1-based header row in the raw sheet")
+    header_row: _PositiveInt = Field(1, description="1-based header row in the raw sheet")
     date_key: str = Field("date", description="Field key of the date column")
     date_format: str = Field("%Y-%m-%d", min_length=2, max_length=32)
 
@@ -155,24 +159,30 @@ class WideSpec(_SpecBase):
     """Declarative spec for a wide table (id row + dynamic date columns)."""
 
     layout: Literal["wide"] = "wide"
-    header_row: int = Field(1, ge=1, description="1-based header row in the clean matrix")
-    data_start_row: int | None = Field(
-        None, ge=2, description="1-based first data row in the clean matrix"
+    header_row: _PositiveInt = Field(1, description="1-based header row in the clean matrix")
+    data_start_row: _DataStartRow | None = Field(
+        None, description="1-based first data row in the clean matrix"
     )
     var_pattern: str = Field(..., min_length=1, max_length=256)
     var_name: str = Field("date", min_length=1, max_length=64)
     value_name: str = Field("qty", min_length=1, max_length=64)
-    read_hidden: bool = False
+    read_hidden: bool = Field(False, strict=True)
     primary_id: str | None = Field(None, description="Field key used as primary id; defaults to first field")
-    block: dict[str, int] | None = Field(
+    block: dict[str, _PositiveInt] | None = Field(
         None, description="Multi-level header: dimension name -> 1-based clean-matrix row"
     )
-    var_header_rows: list[int] | None = Field(
+    var_header_rows: list[_PositiveInt] | None = Field(
         None, description="1-based clean-matrix rows concatenated to form var_value"
     )
 
     @model_validator(mode="after")
     def validate_wide(self):
+        if not self.var_pattern.strip():
+            raise ValueError("var_pattern must not be blank")
+        if not self.var_name.strip() or not self.value_name.strip():
+            raise ValueError("var_name and value_name must not be blank")
+        if self.var_name == self.value_name:
+            raise ValueError("var_name and value_name must differ")
         if self.data_start_row is not None and self.data_start_row <= self.header_row:
             raise ValueError("data_start_row must be greater than header_row")
         try:
@@ -182,23 +192,29 @@ class WideSpec(_SpecBase):
         keys = {field.key for field in self.fields}
         if self.primary_id is not None and self.primary_id not in keys:
             raise ValueError(f"primary_id={self.primary_id!r} must match one of the declared field keys")
-        if self.var_name == self.value_name:
-            raise ValueError("var_name and value_name must differ")
+        data_start = self.data_start_row or self.header_row + 1
         if self.block:
             for name, row in self.block.items():
                 if not name.strip():
                     raise ValueError("block dimension names must not be empty")
-                if row < 1:
-                    raise ValueError(f"block row for {name!r} must be >= 1")
-                if row > self.header_row and row >= (self.data_start_row or self.header_row + 1):
-                    raise ValueError(f"block row for {name!r} must be inside the header region")
+                if not 1 <= row < data_start:
+                    raise ValueError(
+                        f"block row for {name!r} must be inside the header region 1..{data_start - 1}"
+                    )
+            primary_key = self.primary_id or self.fields[0].key
+            primary_column = {field.key: field.column for field in self.fields}[primary_key]
+            if primary_column in self.block:
+                raise ValueError(
+                    f"primary_id column {primary_column!r} cannot come from a block dimension"
+                )
         if self.var_header_rows is not None:
             if not self.var_header_rows:
                 raise ValueError("var_header_rows must be None or a non-empty list")
-            limit = (self.data_start_row or self.header_row + 1) - 1
             for row in self.var_header_rows:
-                if row < 1 or row > limit:
-                    raise ValueError(f"var_header_rows entries must be within 1..{limit}, got {row}")
+                if not 1 <= row < data_start:
+                    raise ValueError(
+                        f"var_header_rows entries must be within 1..{data_start - 1}, got {row}"
+                    )
         return self
 
 

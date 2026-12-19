@@ -6,7 +6,8 @@ import hashlib
 import json
 import os
 import threading
-from datetime import datetime, timezone
+from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal, Protocol
 
@@ -50,12 +51,18 @@ class ConfigStore(Protocol):
     def list(self, client: str) -> list[ConfigRecord]: ...
 
 
+@dataclass(frozen=True)
+class _ActivePointer:
+    version: int
+    history: frozenset[int]
+
+
 class FileConfigStore:
     """Local JSON-file config store.
 
-    Each saved spec is an immutable numbered version. Activation flips the
-    active pointer by rewriting JSON records atomically; no SQLAlchemy or
-    external service is required.
+    Each saved spec is an immutable numbered record. Activation atomically
+    switches an ``active.json`` pointer via ``os.replace``; record files are
+    never rewritten, so a crash cannot lose the previous active version.
     """
 
     def __init__(self, root: str | Path):
@@ -69,6 +76,12 @@ class FileConfigStore:
             raise ValueError("client must not be empty")
         return value
 
+    @staticmethod
+    def _validate_version(version: int) -> int:
+        if isinstance(version, bool) or not isinstance(version, int) or version < 1:
+            raise ValueError(f"version must be a positive integer, got {version!r}")
+        return version
+
     def _client_dir(self, client: str) -> Path:
         digest = hashlib.sha256(client.encode("utf-8")).hexdigest()[:24]
         return self.root / digest
@@ -78,30 +91,103 @@ class FileConfigStore:
         return client_dir / f"v{version:04d}.json"
 
     @staticmethod
-    def _write_record(path: Path, record: ConfigRecord) -> None:
+    def _active_path(client_dir: Path) -> Path:
+        return client_dir / "active.json"
+
+    @staticmethod
+    def _write_json_atomic(path: Path, payload: object) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-        payload = record.model_dump(mode="json")
-        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
         os.replace(tmp, path)
+
+    def _write_record(self, path: Path, record: ConfigRecord) -> None:
+        self._write_json_atomic(path, record.model_dump(mode="json"))
 
     @staticmethod
     def _read_record(path: Path) -> ConfigRecord:
         return ConfigRecord.model_validate_json(path.read_text(encoding="utf-8"))
 
-    def list(self, client: str) -> list[ConfigRecord]:
+    def _read_active_pointer(self, client_dir: Path) -> _ActivePointer | None:
+        path = self._active_path(client_dir)
+        if not path.exists():
+            return None
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            version = payload["version"]
+            raw_history = payload.get("history", [version])
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            return None
+        if (
+            isinstance(version, bool)
+            or not isinstance(version, int)
+            or version < 1
+            or not isinstance(raw_history, list)
+        ):
+            return None
+        history: set[int] = {version}
+        for item in raw_history:
+            if isinstance(item, bool) or not isinstance(item, int) or item < 1:
+                return None
+            history.add(item)
+        return _ActivePointer(version=version, history=frozenset(history))
+
+    def _write_active_pointer(
+        self, client_dir: Path, version: int
+    ) -> _ActivePointer:
+        existing = self._read_active_pointer(client_dir)
+        history = set(existing.history) if existing is not None else set()
+        history.add(version)
+        pointer = _ActivePointer(version=version, history=frozenset(history))
+        self._write_json_atomic(
+            self._active_path(client_dir),
+            {"version": pointer.version, "history": sorted(pointer.history)},
+        )
+        return pointer
+
+    @staticmethod
+    def _apply_active_status(
+        record: ConfigRecord, pointer: _ActivePointer | None
+    ) -> ConfigRecord:
+        if pointer is None:
+            return record
+        if record.version == pointer.version:
+            status = "active"
+        elif record.version in pointer.history or record.status == "active":
+            status = "retired"
+        else:
+            status = record.status
+        if status == record.status:
+            return record
+        return record.model_copy(update={"status": status})
+
+    def _read_all_raw(self, client: str) -> tuple[Path, list[ConfigRecord]]:
         client = self._validate_client(client)
         directory = self._client_dir(client)
+        records: list[ConfigRecord] = []
         if not directory.exists():
-            return []
-        paths = sorted(directory.glob("v*.json"))
-        records = []
-        for path in paths:
+            return directory, records
+        for path in sorted(directory.glob("v*.json")):
+            try:
+                version = int(path.stem[1:])
+            except ValueError:
+                continue
+            if path != self._version_path(directory, version):
+                continue
             try:
                 records.append(self._read_record(path))
             except (OSError, ValueError):
                 continue
-        return sorted(records, key=lambda record: record.version)
+        records.sort(key=lambda record: record.version)
+        return directory, records
+
+    def list(self, client: str) -> list[ConfigRecord]:
+        directory, records = self._read_all_raw(client)
+        pointer = self._read_active_pointer(directory)
+        return [self._apply_active_status(record, pointer) for record in records]
 
     def _next_version(self, client_dir: Path) -> int:
         versions: list[int] = []
@@ -135,44 +221,57 @@ class FileConfigStore:
                 spec=validated.model_dump(mode="json"),
                 summary=summary,
                 created_by=created_by,
-                created_at=datetime.now(timezone.utc),
+                created_at=datetime.now(UTC),
             )
             self._write_record(self._version_path(client_dir, version), record)
             if status == "active":
-                for older in self.list(client):
-                    if older.version != version and older.status == "active":
-                        retired = older.model_copy(update={"status": "retired"})
-                        self._write_record(self._version_path(client_dir, older.version), retired)
+                self._write_active_pointer(client_dir, version)
             return record
 
     def activate(self, client: str, version: int) -> ConfigRecord:
         client = self._validate_client(client)
+        version = self._validate_version(version)
         with self._lock:
-            target = self.load(client, version=version)
-            if target is None:
-                raise KeyError(f"config version {version} for client {client!r} does not exist")
             client_dir = self._client_dir(client)
-            for record in self.list(client):
-                if record.version == version:
-                    updated = record.model_copy(update={"status": "active"})
-                elif record.status == "active":
-                    updated = record.model_copy(update={"status": "retired"})
-                else:
-                    continue
-                self._write_record(self._version_path(client_dir, record.version), updated)
-                if record.version == version:
-                    target = updated
-            return target
+            path = self._version_path(client_dir, version)
+            if not path.exists():
+                raise KeyError(f"config version {version} for client {client!r} does not exist")
+            record = self._read_record(path)
+            pointer = self._write_active_pointer(client_dir, version)
+            return self._apply_active_status(record, pointer)
 
     def load(self, client: str, version: int | None = None) -> ConfigRecord | None:
         client = self._validate_client(client)
         client_dir = self._client_dir(client)
+        pointer = self._read_active_pointer(client_dir)
         if version is not None:
+            version = self._validate_version(version)
             path = self._version_path(client_dir, version)
             if not path.exists():
                 return None
-            return self._read_record(path)
-        active = [record for record in self.list(client) if record.status == "active"]
+            try:
+                record = self._read_record(path)
+            except (OSError, ValueError):
+                return None
+            return self._apply_active_status(record, pointer)
+
+        if pointer is not None:
+            path = self._version_path(client_dir, pointer.version)
+            if path.exists():
+                try:
+                    record = self._read_record(path)
+                except (OSError, ValueError):
+                    record = None
+                if record is not None:
+                    return self._apply_active_status(record, pointer)
+
+        # Legacy/corrupt-pointer fallback: pick the highest stored active record.
+        _, records = self._read_all_raw(client)
+        active: list[ConfigRecord] = []
+        for record in records:
+            resolved = self._apply_active_status(record, pointer)
+            if resolved.status == "active":
+                active.append(resolved)
         if not active:
             return None
         return max(active, key=lambda record: record.version)

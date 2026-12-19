@@ -129,6 +129,39 @@ def test_spec_validation_rules():
         compile_config("bad label!", long_spec())
 
 
+def test_spec_rejects_coerced_controls_and_blank_wide_names():
+    date_binding = FieldBinding(key="date", column="日期")
+    part_binding = FieldBinding(key="partNo", column="零件号")
+
+    with pytest.raises(ValueError):
+        LongSpec(fields=[date_binding], header_row=True)
+    with pytest.raises(ValueError):
+        LongSpec(fields=[date_binding], header_row="2")
+    with pytest.raises(ValueError):
+        LongSpec(fields=[date_binding], sheet=True)
+    with pytest.raises(ValueError):
+        FieldBinding(key="partNo", column="零件号", required="yes")
+
+    with pytest.raises(ValueError):
+        WideSpec(fields=[part_binding], header_row=True, var_pattern="x")
+    with pytest.raises(ValueError):
+        WideSpec(fields=[part_binding], data_start_row=True, var_pattern="x")
+    with pytest.raises(ValueError):
+        WideSpec(fields=[part_binding], block={"g": True}, var_pattern="x")
+    with pytest.raises(ValueError):
+        WideSpec(fields=[part_binding], var_header_rows=[True], var_pattern="x")
+    with pytest.raises(ValueError):
+        WideSpec(fields=[part_binding], read_hidden="true", var_pattern="x")
+    with pytest.raises(ValueError, match="must not be blank"):
+        WideSpec(fields=[part_binding], var_name="   ", var_pattern="x")
+    with pytest.raises(ValueError, match="must not be blank"):
+        WideSpec(fields=[part_binding], value_name="  ", var_pattern="x")
+    with pytest.raises(ValueError, match="must not be blank"):
+        WideSpec(fields=[part_binding], var_pattern="  ")
+    with pytest.raises(ValueError, match="cannot come from a block dimension"):
+        WideSpec(fields=[part_binding], block={"零件号": 1}, var_pattern="x")
+
+
 def test_preview_demo_workbooks_ok():
     long_report = preview_spec(long_workbook_bytes(), long_spec(), label="demo-long")
     assert long_report.ok

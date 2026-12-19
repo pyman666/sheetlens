@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import io
 from functools import cached_property
-from typing import BinaryIO, Literal
+from typing import Annotated, BinaryIO, Literal
 
 import numpy as np
 import pandas as pd
@@ -16,7 +16,7 @@ from openpyxl import load_workbook
 from openpyxl.utils import get_column_letter
 from openpyxl.workbook.workbook import Workbook
 from openpyxl.worksheet.worksheet import Worksheet
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 class FilterBlock(BaseModel):
@@ -24,8 +24,17 @@ class FilterBlock(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    refer_index: int = Field(..., ge=1, description="1-based row or column index")
-    refer_name: str
+    refer_index: Annotated[int, Field(strict=True, ge=1)] = Field(
+        ..., description="1-based row or column index"
+    )
+    refer_name: str = Field(..., min_length=1)
+
+    @field_validator("refer_name")
+    @classmethod
+    def _non_blank_name(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("refer_name must not be blank")
+        return value
 
     def indices_mask(self, arr: np.ndarray) -> np.ndarray:
         return np.char.find(arr.astype(str), self.refer_name) >= 0
@@ -38,13 +47,14 @@ class FilterConfig(BaseModel):
 
     axis: Literal["row", "column"]
     mode: Literal["skip", "use"] = "skip"
-    before: int | None = None
-    after: int | None = None
-    positions: list[int] | None = None
+    before: Annotated[int, Field(strict=True, ge=0)] | None = None
+    after: Annotated[int, Field(strict=True, ge=0)] | None = None
+    positions: list[Annotated[int, Field(strict=True, ge=1)]] | None = None
     blocks: list[FilterBlock] | None = None
 
-    def indices(self, xl: "PyXL") -> np.ndarray:
+    def indices(self, xl: PyXL) -> np.ndarray:
         max_idx = xl.matrix_raw.shape[0 if self.axis == "row" else 1]
+        marker_limit = xl.matrix_raw.shape[1 if self.axis == "row" else 0]
         mask = np.zeros(max_idx, dtype=bool)
 
         if self.before is not None:
@@ -52,11 +62,21 @@ class FilterConfig(BaseModel):
         if self.after is not None:
             mask[self.after :] = True
         if self.positions:
+            invalid = [position for position in self.positions if position > max_idx]
+            if invalid:
+                raise ValueError(
+                    f"{self.axis} filter positions out of range 1..{max_idx}: {invalid}"
+                )
             mask[[p - 1 for p in self.positions]] = True
 
         if self.blocks:
             mat = xl.matrix_filled
             for block in self.blocks:
+                if block.refer_index > marker_limit:
+                    raise ValueError(
+                        f"{self.axis} filter marker row/column {block.refer_index} "
+                        f"is out of range 1..{marker_limit}"
+                    )
                 idx = block.refer_index - 1
                 arr = mat[:, idx] if self.axis == "row" else mat[idx, :]
                 mask |= block.indices_mask(arr)
@@ -69,12 +89,27 @@ class HeaderConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    rows: int = Field(1, description="Number of header rows; data starts after this many rows")
-    row: int = Field(1, description="1-based row containing id column names and dynamic headers")
-    block: dict[str, int] | None = Field(
+    rows: Annotated[int, Field(strict=True, ge=1)] = Field(
+        1, description="Number of header rows; data starts after this many rows"
+    )
+    row: Annotated[int, Field(strict=True, ge=1)] = Field(
+        1, description="1-based row containing id column names and dynamic headers"
+    )
+    block: dict[str, Annotated[int, Field(strict=True, ge=1)]] | None = Field(
         None,
         description="Multi-level header: dimension name -> 1-based row number",
     )
+
+    @field_validator("block")
+    @classmethod
+    def _validate_block(
+        cls, value: dict[str, int] | None
+    ) -> dict[str, int] | None:
+        if value is not None:
+            for name in value:
+                if not name.strip():
+                    raise ValueError("block dimension names must not be empty")
+        return value
 
 
 class ExcelConfig(BaseModel):
@@ -104,6 +139,8 @@ class PyXL:
     """
 
     def __init__(self, file: bytes | bytearray | BinaryIO | str, sheet: int | str = 1):
+        if isinstance(sheet, bool) or not isinstance(sheet, (int, str)):
+            raise ValueError(f"sheet must be a 1-based index or sheet name, got {sheet!r}")
         self.wb: Workbook = load_workbook(_to_stream(file), data_only=True)
         if isinstance(sheet, str):
             if sheet not in self.wb.sheetnames:
@@ -241,7 +278,7 @@ class PyExcel:
         if not cfg.block:
             df.columns = self.matrix[cfg.row - 1].astype(str)
         else:
-            names, rows = zip(*cfg.block.items())
+            names, rows = zip(*cfg.block.items(), strict=True)
             df.columns = pd.MultiIndex.from_arrays(
                 self.matrix[[i - 1 for i in rows]],
                 names=names,

@@ -11,17 +11,21 @@ import io
 import re
 from collections import Counter
 from dataclasses import dataclass, replace
-from typing import Any
+from typing import Annotated, Any
 
 import numpy as np
 import pandas as pd
-from pydantic import Field
+from pydantic import Field, field_validator
 
+from ._mapping import rename_mapping, validate_mapping
 from .cells import header_text, is_nullish, to_id_value, to_number
 from .core import ExcelConfig, FilterBlock, FilterConfig, HeaderConfig, PyExcel, PyXL
 from .errors import ExtractionFailure, WorkbookReadError
 from .models import ExtractionResult
 from .overrides import ConfigOverride
+
+_PositiveInt = Annotated[int, Field(strict=True, ge=1)]
+_NonNegativeInt = Annotated[int, Field(strict=True, ge=0)]
 
 
 class WideConfigOverride(ConfigOverride):
@@ -31,41 +35,72 @@ class WideConfigOverride(ConfigOverride):
     rename id columns. Overrides change only structure, never output semantics.
     """
 
-    header_row: int | None = Field(
-        None, ge=1, description="1-based header row inside the clean matrix"
+    header_row: _PositiveInt | None = Field(
+        None, description="1-based header row inside the clean matrix"
     )
-    header_rows: int | None = Field(
-        None, ge=1, description="Total header row count (overrides header_config.rows)"
+    header_rows: _PositiveInt | None = Field(
+        None, description="Total header row count (overrides header_config.rows)"
     )
-    block: dict[str, int] | None = Field(
+    block: dict[str, _PositiveInt] | None = Field(
         None,
         description="Multi-level header: dimension name -> 1-based clean-matrix row",
     )
-    var_pattern: str | None = Field(None, description="Regex matching dynamic column headers")
-    var_header_rows: list[int] | None = Field(
+    var_pattern: str | None = Field(
+        None, min_length=1, description="Regex matching dynamic column headers"
+    )
+    var_header_rows: list[_PositiveInt] | None = Field(
         None, description="1-based clean-matrix rows concatenated to form var_value"
     )
     read_hidden: bool | None = Field(
-        None, description="Whether hidden rows/columns are read"
+        None, strict=True, description="Whether hidden rows/columns are read"
     )
     id_rename: dict[str, str] | None = Field(
         None, description="Mapping {expected id column: actual id column}"
     )
-    col_filter_before: int | None = Field(None, description="Override col_filter.before")
-    col_filter_after: int | None = Field(None, description="Override col_filter.after")
-    col_filter_blocks: list[dict[str, Any]] | None = Field(
-        None,
-        description="Override col_filter.blocks, each {refer_index: int, refer_name: str}",
+    col_filter_before: _NonNegativeInt | None = Field(None, description="Override col_filter.before")
+    col_filter_after: _NonNegativeInt | None = Field(None, description="Override col_filter.after")
+    col_filter_blocks: list[FilterBlock] | None = Field(
+        None, description="Override col_filter.blocks"
     )
-    row_filter_before: int | None = Field(None, description="Override row_filter.before")
-    row_filter_after: int | None = Field(None, description="Override row_filter.after")
-    row_filter_blocks: list[dict[str, Any]] | None = Field(
-        None,
-        description="Override row_filter.blocks, each {refer_index: int, refer_name: str}",
+    row_filter_before: _NonNegativeInt | None = Field(None, description="Override row_filter.before")
+    row_filter_after: _NonNegativeInt | None = Field(None, description="Override row_filter.after")
+    row_filter_blocks: list[FilterBlock] | None = Field(
+        None, description="Override row_filter.blocks"
     )
 
+    @field_validator("block")
+    @classmethod
+    def _validate_block(
+        cls, value: dict[str, int] | None
+    ) -> dict[str, int] | None:
+        if value is not None:
+            for name in value:
+                if not name.strip():
+                    raise ValueError("block dimension names must not be empty")
+        return value
 
-def _rebuild_filter(cf: FilterConfig, *, before, after, blocks) -> FilterConfig:
+    @field_validator("var_pattern")
+    @classmethod
+    def _validate_var_pattern(cls, value: str | None) -> str | None:
+        if value is not None and not value.strip():
+            raise ValueError("var_pattern must not be blank")
+        return value
+
+    @field_validator("var_header_rows")
+    @classmethod
+    def _validate_var_header_rows(cls, value: list[int] | None) -> list[int] | None:
+        if value is not None and not value:
+            raise ValueError("var_header_rows must be None or a non-empty list")
+        return value
+
+
+def _rebuild_filter(
+    cf: FilterConfig,
+    *,
+    before: int | None,
+    after: int | None,
+    blocks: list[FilterBlock] | None,
+) -> FilterConfig:
     kw: dict[str, Any] = {"axis": cf.axis, "mode": cf.mode}
     if cf.before is not None or before is not None:
         kw["before"] = before if before is not None else cf.before
@@ -74,7 +109,10 @@ def _rebuild_filter(cf: FilterConfig, *, before, after, blocks) -> FilterConfig:
     if cf.positions is not None:
         kw["positions"] = cf.positions
     if blocks is not None:
-        kw["blocks"] = [FilterBlock(**b) for b in blocks]
+        kw["blocks"] = [
+            block if isinstance(block, FilterBlock) else FilterBlock.model_validate(block)
+            for block in blocks
+        ]
     elif cf.blocks is not None:
         kw["blocks"] = cf.blocks
     return FilterConfig(**kw)
@@ -120,8 +158,11 @@ class WideExcelConfig:
     def __post_init__(self) -> None:
         if not self.label.strip():
             raise ValueError("label must not be empty")
-        if not self.id_map:
-            raise ValueError("id_map must not be empty")
+        validate_mapping(self.id_map, what="id_map")
+        if not self.var_name.strip() or not self.value_name.strip():
+            raise ValueError("var_name and value_name must not be blank")
+        if self.var_name == self.value_name:
+            raise ValueError("var_name and value_name must differ")
         repeats = [v for v, count in Counter(self.id_map.values()).items() if count > 1]
         if repeats:
             raise ValueError(f"id_map output values must be unique; duplicates: {repeats}")
@@ -135,14 +176,38 @@ class WideExcelConfig:
             self._var_re = re.compile(self.var_pattern)
         except re.error as exc:
             raise ValueError(f"var_pattern is not a valid regex: {self.var_pattern!r} ({exc})") from exc
+        header = self.excel_config.header_config
+        if header.row > header.rows:
+            raise ValueError(
+                f"header_config.row={header.row} must not exceed header_config.rows={header.rows}"
+            )
+        if header.block:
+            invalid_block = {
+                name: row for name, row in header.block.items() if row < 1 or row > header.rows
+            }
+            if invalid_block:
+                raise ValueError(
+                    f"header_config.block rows must be within 1..{header.rows}: {invalid_block}"
+                )
+            if self.primary_id in header.block:
+                raise ValueError(
+                    f"primary_id={self.primary_id!r} cannot come from a block dimension; "
+                    "use an inline id column"
+                )
         if self.var_header_rows is not None:
             if not self.var_header_rows:
                 raise ValueError("var_header_rows must be None (default) or a non-empty list")
             for row in self.var_header_rows:
-                if not isinstance(row, int) or row < 1:
+                if isinstance(row, bool) or not isinstance(row, int) or row < 1:
                     raise ValueError(
                         f"var_header_rows elements must be >=1 ints, got {self.var_header_rows!r}"
                     )
+                if row > header.rows:
+                    raise ValueError(
+                        f"var_header_rows contains {row}, exceeding header rows {header.rows}"
+                    )
+        if isinstance(self.sheet, bool) or not isinstance(self.sheet, (int, str)):
+            raise ValueError(f"sheet must be a 1-based index or sheet name, got {self.sheet!r}")
         if isinstance(self.sheet, int) and self.sheet < 1:
             raise ValueError("sheet index must be a 1-based positive integer")
         if isinstance(self.sheet, str) and not self.sheet.strip():
@@ -178,15 +243,21 @@ def apply_wide_override(config: WideExcelConfig, override: ConfigOverride) -> Wi
             override.row_filter_blocks,
         )
     )
+    rename: dict[str, str] = {}
+    new_id_map: dict[str, str] | None = None
+    if override.id_rename is not None:
+        rename = dict(override.id_rename)
+        new_id_map = rename_mapping(config.id_map, rename, what="id_map")
+    id_changed = new_id_map is not None and new_id_map != config.id_map
     if not any(
         (
             header_changed,
             col_changed,
             row_changed,
+            id_changed,
             override.var_pattern is not None,
             override.var_header_rows is not None,
             override.read_hidden is not None,
-            override.id_rename is not None,
         )
     ):
         raise ValueError("WideConfigOverride must change at least one effective field")
@@ -198,12 +269,7 @@ def apply_wide_override(config: WideExcelConfig, override: ConfigOverride) -> Wi
         kw["var_header_rows"] = override.var_header_rows
     if override.read_hidden is not None:
         kw["read_hidden"] = override.read_hidden
-    if override.id_rename is not None:
-        rename = dict(override.id_rename)
-        new_id_map = {
-            rename.get(expected, expected): json_field
-            for expected, json_field in config.id_map.items()
-        }
+    if id_changed and new_id_map is not None:
         kw["id_map"] = new_id_map
         if config.primary_id and config.primary_id in rename:
             kw["primary_id"] = rename[config.primary_id]
@@ -253,6 +319,17 @@ def build_clean_matrix(raw: bytes, *, config: WideExcelConfig) -> np.ndarray:
     return pe.matrix
 
 
+def _var_value_from_rows(
+    matrix: np.ndarray,
+    column_pos: int,
+    rows: list[int],
+    fallback: str,
+) -> str:
+    parts = [header_text(matrix[row - 1, column_pos]) for row in rows]
+    parts = [part for part in parts if part]
+    return "/".join(parts) if parts else fallback
+
+
 def _try_python_path(
     matrix: np.ndarray,
     config: WideExcelConfig,
@@ -276,7 +353,7 @@ def _try_python_path(
         )
 
     if header_config.block:
-        names, block_rows = zip(*header_config.block.items())
+        names, block_rows = zip(*header_config.block.items(), strict=True)
         level_idx = {name: i for i, name in enumerate(names)}
         df = pd.DataFrame(matrix[header_config.rows :])
         df.columns = pd.MultiIndex.from_arrays(
@@ -321,7 +398,12 @@ def _try_python_path(
                 continue
             if not var_re.search(col[-1]):
                 continue
-            dynamic_cols.append((pos, col, col[-1]))
+            var_value = (
+                _var_value_from_rows(matrix, pos, config.var_header_rows, col[-1])
+                if config.var_header_rows
+                else col[-1]
+            )
+            dynamic_cols.append((pos, col, var_value))
 
         if not dynamic_cols:
             raise ExtractionFailure(
@@ -354,7 +436,12 @@ def _try_python_path(
         raw_header = [header_text(value) for value in matrix[header_row - 1]]
         df = pd.DataFrame(matrix[header_config.rows :], columns=raw_header)
 
-        missing = [key for key in config.id_map if key not in df.columns]
+        id_positions: dict[str, int] = {}
+        for pos, raw_name in enumerate(raw_header):
+            if raw_name is not None and raw_name not in id_positions:
+                id_positions[raw_name] = pos
+
+        missing = [key for key in config.id_map if key not in id_positions]
         if missing:
             raise ExtractionFailure(
                 f"Header row {header_row} is missing configured id columns: {missing}",
@@ -364,9 +451,9 @@ def _try_python_path(
                 },
             )
 
-        df = df[
-            df[config.primary_id].apply(lambda value: not is_nullish(value))
-        ].reset_index(drop=True)
+        primary_pos = id_positions[config.primary_id]
+        mask = df.iloc[:, primary_pos].apply(lambda value: not is_nullish(value))
+        df = df[mask.to_numpy()].reset_index(drop=True)
 
         var_header_rows = config.var_header_rows or [header_row]
         for row_number in var_header_rows:
@@ -377,16 +464,14 @@ def _try_python_path(
 
         id_col_set = set(config.id_map)
         var_re = config._var_re
-        dynamic_cols: list[tuple[str, str]] = []
+        dynamic_cols: list[tuple[int, str]] = []
         for i, col_name in enumerate(raw_header):
             if col_name in id_col_set or col_name is None:
                 continue
             if not var_re.search(col_name):
                 continue
-            parts = [header_text(matrix[r - 1, i]) for r in var_header_rows]
-            parts = [part for part in parts if part]
-            var_value = "/".join(parts) if parts else col_name
-            dynamic_cols.append((col_name, var_value))
+            var_value = _var_value_from_rows(matrix, i, var_header_rows, col_name)
+            dynamic_cols.append((i, var_value))
 
         if not dynamic_cols:
             raise ExtractionFailure(
@@ -394,15 +479,19 @@ def _try_python_path(
                 ctx={"candidate_columns": [h for h in raw_header if h]},
             )
 
-        df = df.rename(columns=config.id_map)
-        id_json_names = list(config.id_map.values())
-
+        id_sources = [
+            (id_positions[raw_name], json_name)
+            for raw_name, json_name in config.id_map.items()
+        ]
         rows: list[dict] = []
         for _, row in df.iterrows():
-            id_vals = {key: to_id_value(row[key]) for key in id_json_names}
+            id_vals = {
+                json_name: to_id_value(row.iloc[pos])
+                for pos, json_name in id_sources
+            }
             data = []
-            for raw_col, var_value in dynamic_cols:
-                qty = to_number(row.get(raw_col))
+            for pos, var_value in dynamic_cols:
+                qty = to_number(row.iloc[pos])
                 if qty is None:
                     continue
                 data.append({config.var_name: var_value, config.value_name: qty})

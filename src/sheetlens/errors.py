@@ -28,7 +28,3 @@ class ExtractionFailure(ExtractionError):
 
 class WorkbookReadError(ExtractionError):
     """The workbook itself could not be read (corrupt file, bad sheet, ...)."""
-
-
-class ConfigError(ValueError):
-    """A config or serialized spec is invalid."""

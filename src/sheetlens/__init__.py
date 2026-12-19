@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from .cells import clean_cell, header_text, is_nullish, to_id_value, to_number
 from .core import ExcelConfig, FilterBlock, FilterConfig, HeaderConfig, PyExcel, PyXL
-from .dates import NormalizeReport, normalize_column, parse_cell_date
-from .errors import ConfigError, ExcelExtractError, ExtractionError, ExtractionFailure, WorkbookReadError
+from .dates import NormalizeReport, ParsedCell, normalize_column, parse_cell_date
+from .errors import ExcelExtractError, ExtractionError, ExtractionFailure, WorkbookReadError
 from .long import (
     LongConfigOverride,
     LongExcelConfig,
@@ -38,7 +38,6 @@ from .wide import (
 __version__ = "0.1.0"
 
 __all__ = [
-    "ConfigError",
     "ConfigOverride",
     "ConfigRecord",
     "ConfigStore",
@@ -56,6 +55,7 @@ __all__ = [
     "LongExcelConfig",
     "LongSpec",
     "NormalizeReport",
+    "ParsedCell",
     "PreviewIssue",
     "PreviewReport",
     "PyExcel",

@@ -36,12 +36,18 @@ def test_number_and_id_normalization():
     assert to_number("") is None
     assert to_number("abc") is None
     assert to_number(float("nan")) is None
+    assert to_number(float("inf")) is None
+    assert to_number(float("-inf")) is None
+    assert to_number("nan") is None
+    assert to_number("inf") is None
+    assert to_number("-Infinity") is None
 
     assert to_id_value(100.0) == "100"
     assert to_id_value(100) == "100"
     assert to_id_value(1.5) == "1.5"
     assert to_id_value(True) is None
     assert to_id_value(None) is None
+    assert to_id_value(float("inf")) is None
     assert to_id_value("P-001") == "P-001"
 
 
@@ -84,6 +90,8 @@ def test_parse_excel_serial_dates():
     parsed_float = parse_cell_date(float(serial) + 0.5)
     assert parsed_float.date == date(2026, 1, 5)
     assert parsed_float.source_kind == "excel_serial"
+    assert parse_cell_date(float("inf")).date is None
+    assert parse_cell_date(float("-inf")).date is None
 
 
 def test_normalize_column_mixed_sources_and_unparseable():

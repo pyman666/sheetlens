@@ -43,7 +43,9 @@ def test_source_has_no_forbidden_imports():
 
 
 def test_package_imports_and_extracts_with_forbidden_modules_blocked():
-    script = """
+    script = r"""
+import io
+import json
 import sys
 
 FORBIDDEN = {'infra', 'document', 'fastapi', 'starlette', 'sqlalchemy', 'redis', 'flask', 'django', 'celery'}
@@ -55,10 +57,60 @@ class Blocker:
         return None
 
 sys.meta_path.insert(0, Blocker())
+
 import sheetlens
+from openpyxl import Workbook
+
 assert sheetlens.__version__ == '0.1.0'
-spec = sheetlens.parse_spec('{"layout":"long","sheet":1,"fields":[{"key":"date","column":"日期"},{"key":"qty","column":"数量"}]}')
-raw = None
+
+
+def workbook_bytes(rows):
+    workbook = Workbook()
+    sheet = workbook.active
+    for row in rows:
+        sheet.append(row)
+    buffer = io.BytesIO()
+    workbook.save(buffer)
+    return buffer.getvalue()
+
+
+long_raw = workbook_bytes([
+    ['parts', 'day', 'qty'],
+    ['P1', '2026-01-05', 2],
+])
+long_spec = sheetlens.parse_spec(json.dumps({
+    'layout': 'long',
+    'fields': [
+        {'key': 'partNo', 'column': 'parts'},
+        {'key': 'date', 'column': 'day'},
+        {'key': 'qty', 'column': 'qty'},
+    ],
+}))
+long_report = sheetlens.preview_spec(long_raw, long_spec, label='probe-long')
+assert long_report.ok, long_report.issues
+long_result = sheetlens.extract_long(
+    long_raw,
+    sheetlens.compile_config('probe-long', long_spec),
+)
+assert long_result.via == 'python'
+assert long_result.rows == [{'partNo': 'P1', 'date': '2026-01-05', 'qty': 2}]
+
+wide_raw = workbook_bytes([
+    ['parts', '2026-01-05'],
+    ['P1', 4],
+])
+wide_spec = sheetlens.parse_spec(json.dumps({
+    'layout': 'wide',
+    'var_pattern': r'^20\d{2}-\d{2}-\d{2}$',
+    'fields': [{'key': 'partNo', 'column': 'parts'}],
+}))
+wide_result = sheetlens.extract_wide(
+    wide_raw,
+    sheetlens.compile_config('probe-wide', wide_spec),
+)
+assert wide_result.rows == [
+    {'partNo': 'P1', 'data': [{'date': '2026-01-05', 'qty': 4}]}
+]
 """
     env = os.environ.copy()
     src = str(ROOT / "src")

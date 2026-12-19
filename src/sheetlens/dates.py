@@ -5,13 +5,14 @@ Dates are normalized with rules only: no LLM call is needed or desirable.
 
 from __future__ import annotations
 
+import math
 import re
 from collections import Counter
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
-from typing import Iterable
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 # Excel serial dates use an epoch of 1899-12-30 (accounting for the 1900 leap-year bug).
 _EXCEL_EPOCH: date = date(1899, 12, 30)
@@ -31,51 +32,53 @@ _STRING_FORMATS: list[tuple[str, re.Pattern[str]]] = [
 ]
 
 
-@dataclass
-class _ParsedCell:
+@dataclass(frozen=True)
+class ParsedCell:
+    """Result of parsing one cell as a date."""
+
     date: date | None
     source_kind: str  # datetime_cell / string:<format> / excel_serial / unparseable
 
 
-def parse_cell_date(value: object) -> _ParsedCell:
+def parse_cell_date(value: object) -> ParsedCell:
     """Parse a single cell into a date, retaining its source-kind classification."""
     if value is None or value == "":
-        return _ParsedCell(None, "unparseable")
+        return ParsedCell(None, "unparseable")
 
     if isinstance(value, datetime):
-        return _ParsedCell(value.date(), "datetime_cell")
+        return ParsedCell(value.date(), "datetime_cell")
     if isinstance(value, date):
-        return _ParsedCell(value, "datetime_cell")
+        return ParsedCell(value, "datetime_cell")
     if isinstance(value, bool):
-        return _ParsedCell(None, "unparseable")
+        return ParsedCell(None, "unparseable")
 
     if isinstance(value, int):
         if _EXCEL_SERIAL_MIN <= value <= _EXCEL_SERIAL_MAX:
-            return _ParsedCell(_EXCEL_EPOCH + timedelta(days=int(value)), "excel_serial")
-        return _ParsedCell(None, "unparseable")
+            return ParsedCell(_EXCEL_EPOCH + timedelta(days=value), "excel_serial")
+        return ParsedCell(None, "unparseable")
 
     if isinstance(value, float):
-        if value != value:  # NaN
-            return _ParsedCell(None, "unparseable")
+        if not math.isfinite(value):
+            return ParsedCell(None, "unparseable")
         nv = int(value)
         if _EXCEL_SERIAL_MIN <= nv <= _EXCEL_SERIAL_MAX:
-            return _ParsedCell(_EXCEL_EPOCH + timedelta(days=nv), "excel_serial")
-        return _ParsedCell(None, "unparseable")
+            return ParsedCell(_EXCEL_EPOCH + timedelta(days=nv), "excel_serial")
+        return ParsedCell(None, "unparseable")
 
     if isinstance(value, str):
         text = value.strip()
         if not text:
-            return _ParsedCell(None, "unparseable")
+            return ParsedCell(None, "unparseable")
         for py_fmt, rgx in _STRING_FORMATS:
             if not rgx.match(text):
                 continue
             try:
-                return _ParsedCell(datetime.strptime(text, py_fmt).date(), f"string:{py_fmt}")
+                return ParsedCell(datetime.strptime(text, py_fmt).date(), f"string:{py_fmt}")
             except ValueError:
                 continue
-        return _ParsedCell(None, "unparseable")
+        return ParsedCell(None, "unparseable")
 
-    return _ParsedCell(None, "unparseable")
+    return ParsedCell(None, "unparseable")
 
 
 class NormalizeReport(BaseModel):
@@ -88,7 +91,7 @@ class NormalizeReport(BaseModel):
     total_rows: int
     parsed_rows: int
     unparseable_rows: int
-    unparseable_samples: list[str] = []
+    unparseable_samples: list[str] = Field(default_factory=list)
 
 
 _KIND_DESC: dict[str, str] = {
@@ -132,7 +135,7 @@ def normalize_column(
         len(kind_counts) == 1
         and next(iter(kind_counts)) == f"string:{target_date_format}"
     )
-    unparseable = [repr(v) for v, p in zip(vals_list, parsed) if p.date is None]
+    unparseable = [repr(v) for v, p in zip(vals_list, parsed, strict=True) if p.date is None]
 
     report = NormalizeReport(
         date_column=date_column,

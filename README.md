@@ -138,7 +138,7 @@ A successful result has:
 
 ```python
 ExtractionResult(
-    rows=[...],          # plain JSON-compatible dicts
+    rows=[...],          # plain dicts; serialize with model_dump(mode="json")
     via="python",        # deterministic path (llm_repair reserved for future optional proposals)
     meta={...},          # date report / dynamic column count
 )
@@ -325,9 +325,11 @@ active = store.load("monthly-issue")
 record = store.load("monthly-issue", version=1)  # pinned version, even if retired
 ```
 
-- Versions are immutable numbered JSON records (`v0001.json`, ...).
+- Versions are immutable numbered JSON records (`v0001.json`, ...) that are
+  never rewritten after creation.
 - States: `pending`, `active`, `retired`.
-- Activating a version retires the previous active version atomically.
+- Activation switches a small `active.json` pointer atomically via
+  `os.replace`; previous active versions are reported as `retired`.
 - No database, SQLAlchemy, or external service is required.
 - `ConfigStore` is a protocol; production services can supply their own store
   while still persisting the same spec JSON.
@@ -339,8 +341,8 @@ record = store.load("monthly-issue", version=1)  # pinned version, even if retir
 `tests/test_import_boundaries.py` enforces that the package source has no
 imports from `infra`, `document`, `fastapi`, `starlette`, `sqlalchemy`,
 `redis`, `flask`, `django`, or `celery`, and that no `clients/` directory
-exists inside the package. A runtime check imports and uses the package with
-those modules blocked.
+exists inside the package. A runtime check imports the package and extracts
+both long and wide sample workbooks while all of those modules are blocked.
 
 This package is intentionally narrower than a document-processing framework:
 one job, Excel business-model extraction, deterministic by default.
@@ -380,7 +382,8 @@ This repository is the **single source of truth** for `sheetlens`. The private
 monorepo stays the source of truth for its private packages; it consumes
 `sheetlens` as a normal dependency.
 
-- `.github/workflows/ci.yml` runs Ruff and pytest on pushes and pull requests.
+- `.github/workflows/ci.yml` runs Ruff, pytest, and `uv build` on pushes and
+  pull requests.
 - `.github/workflows/publish.yml` runs on version tags, checks that the tag
   matches `pyproject.toml`, runs tests, builds, and publishes to PyPI through
   [Trusted Publishing](https://docs.pypi.org/trusted-publishers/).
