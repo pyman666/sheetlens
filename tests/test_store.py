@@ -60,6 +60,9 @@ def test_file_config_store_validation_and_errors(tmp_path):
     store = FileConfigStore(tmp_path / "configs")
     with pytest.raises(ValueError, match="client"):
         store.save("  ", long_spec())
+    with pytest.raises(ValueError, match="status"):
+        store.save("demo", long_spec(), status="retired")  # type: ignore[arg-type]
+    assert store.list("demo") == []
     with pytest.raises(ValueError):
         store.save("demo", {"layout": "long", "fields": []})
     with pytest.raises(KeyError):

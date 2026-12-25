@@ -135,9 +135,7 @@ class FileConfigStore:
             history.add(item)
         return _ActivePointer(version=version, history=frozenset(history))
 
-    def _write_active_pointer(
-        self, client_dir: Path, version: int
-    ) -> _ActivePointer:
+    def _write_active_pointer(self, client_dir: Path, version: int) -> _ActivePointer:
         existing = self._read_active_pointer(client_dir)
         history = set(existing.history) if existing is not None else set()
         history.add(version)
@@ -149,9 +147,7 @@ class FileConfigStore:
         return pointer
 
     @staticmethod
-    def _apply_active_status(
-        record: ConfigRecord, pointer: _ActivePointer | None
-    ) -> ConfigRecord:
+    def _apply_active_status(record: ConfigRecord, pointer: _ActivePointer | None) -> ConfigRecord:
         if pointer is None:
             return record
         if record.version == pointer.version:
@@ -209,6 +205,8 @@ class FileConfigStore:
         created_by: str = "",
     ) -> ConfigRecord:
         client = self._validate_client(client)
+        if status not in ("pending", "active"):
+            raise ValueError(f"status must be 'pending' or 'active', got {status!r}")
         validated = parse_spec(spec)
         with self._lock:
             client_dir = self._client_dir(client)
@@ -258,14 +256,15 @@ class FileConfigStore:
         if pointer is not None:
             path = self._version_path(client_dir, pointer.version)
             if path.exists():
+                loaded: ConfigRecord | None
                 try:
-                    record = self._read_record(path)
+                    loaded = self._read_record(path)
                 except (OSError, ValueError):
-                    record = None
-                if record is not None:
-                    return self._apply_active_status(record, pointer)
+                    loaded = None
+                if loaded is not None:
+                    return self._apply_active_status(loaded, pointer)
 
-        # Legacy/corrupt-pointer fallback: pick the highest stored active record.
+        # No usable pointer: fall back to the highest stored active record.
         _, records = self._read_all_raw(client)
         active: list[ConfigRecord] = []
         for record in records:

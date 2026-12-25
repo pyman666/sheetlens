@@ -4,13 +4,25 @@ build-backend = "hatchling.build"
 
 [project]
 name = "sheetlens"
-version = "0.1.0"
+version = "0.2.0"
 description = "Schema-directed, deterministic Excel extraction for business models."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
 requires-python = ">=3.11"
 authors = [{ name = "sheetlens contributors" }]
+keywords = ["excel", "spreadsheet", "deterministic", "extraction", "pydantic"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Office/Business",
+    "Typing :: Typed",
+]
 dependencies = [
     "numpy>=1.26",
     "openpyxl>=3.1",
@@ -18,8 +30,14 @@ dependencies = [
     "pydantic>=2.7",
 ]
 
+[project.urls]
+Homepage = "https://github.com/pyman666/sheetlens"
+Repository = "https://github.com/pyman666/sheetlens"
+Issues = "https://github.com/pyman666/sheetlens/issues"
+
 [project.optional-dependencies]
 dev = [
+    "mypy>=1.10",
     "pytest>=8.0",
     "ruff>=0.5",
 ]
@@ -30,6 +48,14 @@ sheetlens = "sheetlens.cli:main"
 [tool.hatch.build.targets.wheel]
 packages = ["src/sheetlens"]
 
+[tool.hatch.build.targets.sdist]
+exclude = ["/.github", "/uv.lock"]
+
+[tool.mypy]
+python_version = "3.11"
+ignore_missing_imports = true
+disallow_untyped_defs = true
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
@@ -39,7 +65,7 @@ target-version = "py311"
 line-length = 120
 
 [tool.ruff.lint]
-select = ["E4", "E7", "E9", "F", "I"]
+select = ["B", "E4", "E7", "E9", "F", "I"]
 
 [tool.ruff.lint.per-file-ignores]
 "__init__.py" = ["F401"]

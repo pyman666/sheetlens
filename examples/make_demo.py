@@ -1,7 +1,6 @@
 """Generate synthetic demo workbooks for sheetlens.
 
-All data in these workbooks is fictional and intended only for documentation
-and tests.
+All data in these workbooks is fictional.
 """
 
 from __future__ import annotations

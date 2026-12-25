@@ -9,14 +9,14 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+from . import __version__
+from .api import extract
 from .errors import ExtractionError
-from .long import LongExcelConfig, extract_long
 from .preview import preview_spec
-from .spec import compile_config, parse_spec
-from .wide import WideExcelConfig, extract_wide
+from .spec import LongSpec, WideSpec, compile_config, parse_spec
 
 
-def _read_spec(path: str):
+def _read_spec(path: str) -> LongSpec | WideSpec:
     if path == "-":
         buffer = getattr(sys.stdin, "buffer", None)
         text = buffer.read().decode("utf-8") if buffer is not None else sys.stdin.read()
@@ -29,8 +29,8 @@ def _read_workbook(path: str) -> bytes:
     return Path(path).read_bytes()
 
 
-def _write_stream(stream, text: str) -> None:
-    """Write UTF-8 text even when the Windows console uses a legacy codepage."""
+def _write_stream(stream: Any, text: str) -> None:
+    """Write text to a stream as UTF-8."""
     payload = text + "\n"
     encoding = (getattr(stream, "encoding", None) or "").lower().replace("_", "-")
     if encoding in {"utf-8", "utf8"}:
@@ -65,20 +65,33 @@ def _dump(payload: Any, *, output: str | None = None) -> None:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="sheetlens", description="Deterministic Excel extraction from declarative specs.")
+    parser = argparse.ArgumentParser(
+        prog="sheetlens", description="Deterministic Excel extraction from declarative specs."
+    )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
 
     preview = sub.add_parser("preview", help="compile a spec and validate it on a sample workbook")
     preview.add_argument("workbook", help="path to .xlsx file")
     preview.add_argument("--spec", required=True, help="spec JSON file (or '-' for stdin)")
     preview.add_argument("--label", default="preview", help="config label used in diagnostics")
+    preview.add_argument(
+        "--check-formulas",
+        action="store_true",
+        help="scan the sheet for formula cells with no cached value",
+    )
+    preview.add_argument(
+        "--strict-values",
+        action="store_true",
+        help="treat skipped non-numeric dynamic value cells in wide layout as errors",
+    )
     preview.add_argument("--output", help="write JSON report to this file instead of stdout")
 
-    extract = sub.add_parser("extract", help="run deterministic extraction")
-    extract.add_argument("workbook", help="path to .xlsx file")
-    extract.add_argument("--spec", required=True, help="spec JSON file (or '-' for stdin)")
-    extract.add_argument("--label", default="extract", help="config label used in diagnostics")
-    extract.add_argument("--output", help="write JSON result to this file instead of stdout")
+    extract_parser = sub.add_parser("extract", help="run deterministic extraction")
+    extract_parser.add_argument("workbook", help="path to .xlsx file")
+    extract_parser.add_argument("--spec", required=True, help="spec JSON file (or '-' for stdin)")
+    extract_parser.add_argument("--label", default="extract", help="config label used in diagnostics")
+    extract_parser.add_argument("--output", help="write JSON result to this file instead of stdout")
 
     validate = sub.add_parser("validate-spec", help="validate and compile a spec without a workbook")
     validate.add_argument("--spec", required=True, help="spec JSON file (or '-' for stdin)")
@@ -107,17 +120,17 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         raw = _read_workbook(args.workbook)
         if args.command == "preview":
-            report = preview_spec(raw, spec, label=args.label)
+            report = preview_spec(
+                raw,
+                spec,
+                label=args.label,
+                check_formulas=args.check_formulas,
+                strict_values=args.strict_values,
+            )
             _dump(report.model_dump(mode="json"), output=args.output)
             return 0 if report.ok else 1
 
-        config = compile_config(args.label, spec)
-        if isinstance(config, LongExcelConfig):
-            result = extract_long(raw, config)
-        elif isinstance(config, WideExcelConfig):
-            result = extract_wide(raw, config)
-        else:  # pragma: no cover - exhaustive by construction
-            raise TypeError(f"Unsupported config type: {type(config).__name__}")
+        result = extract(raw, spec, label=args.label)
         _dump(result.model_dump(mode="json"), output=args.output)
         return 0
     except (ExtractionError, OSError, ValueError, json.JSONDecodeError) as exc:

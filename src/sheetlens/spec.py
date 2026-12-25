@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import re
-from datetime import datetime
 from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, field_validator, model_validator
 
 from .core import ExcelConfig, HeaderConfig
+from .dates import validate_date_format
 from .long import LongExcelConfig
 from .wide import WideExcelConfig
 
@@ -59,9 +59,7 @@ class FieldBinding(BaseModel):
     key: str = Field(..., min_length=1, max_length=64, description="Output JSON field key")
     column: str = Field(..., min_length=1, max_length=128, description="Excel column header")
     label: str | None = Field(None, max_length=64, description="Optional display label")
-    required: bool = Field(
-        True, strict=True, description="Whether an empty value is a preview error"
-    )
+    required: bool = Field(True, strict=True, description="Whether an empty value is a preview error")
 
     @field_validator("key", "column", "label", mode="before")
     @classmethod
@@ -99,8 +97,7 @@ def validate_fields(
         if layout == "wide" and field.key == "data":
             raise ValueError("Field key 'data' is reserved in wide layout")
         if layout == "wide" and field.key in {var_name, value_name}:
-            # Nested data keys do not collide structurally, but reject them to keep
-            # the output model unambiguous for downstream business contracts.
+            # Keep wide output keys distinct from var_name/value_name.
             raise ValueError(f"Wide id field key {field.key!r} must differ from var_name/value_name")
 
 
@@ -108,15 +105,13 @@ class _SpecBase(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     version: Literal[1] = 1
-    sheet: Annotated[int, Field(strict=True)] | str = Field(
-        1, description="Sheet name or 1-based sheet index"
-    )
+    sheet: Annotated[int, Field(strict=True)] | str = Field(1, description="Sheet name or 1-based sheet index")
     fields: list[FieldBinding] = Field(..., min_length=1, max_length=_MAX_FIELDS)
     description: str = Field("", max_length=1000, description="Business meaning of the report")
     notes: str = Field("", max_length=1000, description="Optional notes for config repair")
 
     @model_validator(mode="after")
-    def validate_common(self):
+    def validate_common(self) -> _SpecBase:
         if isinstance(self.sheet, bool):
             raise ValueError("sheet must be a 1-based positive integer or a non-empty sheet name")
         if isinstance(self.sheet, int) and self.sheet < 1:
@@ -141,17 +136,10 @@ class LongSpec(_SpecBase):
     date_format: str = Field("%Y-%m-%d", min_length=2, max_length=32)
 
     @model_validator(mode="after")
-    def validate_long(self):
+    def validate_long(self) -> LongSpec:
         if self.date_key not in {field.key for field in self.fields}:
             raise ValueError(f"date_key={self.date_key!r} must match one of the declared field keys")
-        directives = re.findall(r"%([A-Za-z%])", self.date_format)
-        allowed = set("aAbBcdHIjmMpSUwWxXyYZfzGVu%")
-        if not directives or any(directive not in allowed for directive in directives):
-            raise ValueError("date_format must be a valid strftime format")
-        try:
-            datetime.now().strftime(self.date_format)
-        except (ValueError, TypeError) as exc:
-            raise ValueError(f"Invalid date_format: {exc}") from exc
+        validate_date_format(self.date_format)
         return self
 
 
@@ -160,9 +148,7 @@ class WideSpec(_SpecBase):
 
     layout: Literal["wide"] = "wide"
     header_row: _PositiveInt = Field(1, description="1-based header row in the clean matrix")
-    data_start_row: _DataStartRow | None = Field(
-        None, description="1-based first data row in the clean matrix"
-    )
+    data_start_row: _DataStartRow | None = Field(None, description="1-based first data row in the clean matrix")
     var_pattern: str = Field(..., min_length=1, max_length=256)
     var_name: str = Field("date", min_length=1, max_length=64)
     value_name: str = Field("qty", min_length=1, max_length=64)
@@ -176,7 +162,7 @@ class WideSpec(_SpecBase):
     )
 
     @model_validator(mode="after")
-    def validate_wide(self):
+    def validate_wide(self) -> WideSpec:
         if not self.var_pattern.strip():
             raise ValueError("var_pattern must not be blank")
         if not self.var_name.strip() or not self.value_name.strip():
@@ -198,23 +184,17 @@ class WideSpec(_SpecBase):
                 if not name.strip():
                     raise ValueError("block dimension names must not be empty")
                 if not 1 <= row < data_start:
-                    raise ValueError(
-                        f"block row for {name!r} must be inside the header region 1..{data_start - 1}"
-                    )
+                    raise ValueError(f"block row for {name!r} must be inside the header region 1..{data_start - 1}")
             primary_key = self.primary_id or self.fields[0].key
             primary_column = {field.key: field.column for field in self.fields}[primary_key]
             if primary_column in self.block:
-                raise ValueError(
-                    f"primary_id column {primary_column!r} cannot come from a block dimension"
-                )
+                raise ValueError(f"primary_id column {primary_column!r} cannot come from a block dimension")
         if self.var_header_rows is not None:
             if not self.var_header_rows:
                 raise ValueError("var_header_rows must be None or a non-empty list")
             for row in self.var_header_rows:
                 if not 1 <= row < data_start:
-                    raise ValueError(
-                        f"var_header_rows entries must be within 1..{data_start - 1}, got {row}"
-                    )
+                    raise ValueError(f"var_header_rows entries must be within 1..{data_start - 1}, got {row}")
         return self
 
 
@@ -238,9 +218,10 @@ def compile_config(label: str, spec: LongSpec | WideSpec) -> LongExcelConfig | W
     notes = spec.notes.strip()
     mapping_text = ", ".join(f"{key} <- {column}" for key, column in fields.items())
     description = spec.description.strip() or f"sheetlens config {label}: {mapping_text}"
+    notes_part = f" Notes: {notes}." if notes else ""
     repair_prompt = (
-        "The caller supplied this field contract; output field names and meanings must not change. "
-        f"Report description: {description}. Field mapping: {mapping_text}. Notes: {notes or 'none'}"
+        "Output field contract is owned by the caller; do not alter field keys or meanings. "
+        f"Report: {description}. Field mapping: {mapping_text}.{notes_part}"
     )
 
     if isinstance(spec, LongSpec):

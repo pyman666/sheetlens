@@ -53,15 +53,39 @@ def test_hidden_rows_and_columns_are_skipped_by_default():
     assert unfiltered.matrix.shape == (3, 3)
 
 
+def test_hidden_column_ranges_do_not_hide_later_columns():
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Sheet1"
+    ws.append(["A", "B", "C", "D", "E"])
+    ws.append([1, 2, 3, 4, 5])
+    ws.column_dimensions["B"].hidden = True
+    ws.column_dimensions.group("D", "E", hidden=True)
+    raw = to_bytes(wb)
+
+    xl = PyXL(io.BytesIO(raw), sheet=1)
+    assert xl.hidden_cols_0b == {1, 3, 4}
+
+    config = ExcelConfig(header_config=HeaderConfig(rows=1, row=1))
+    filtered = PyExcel(xl, read_hidden=False, config=config)
+    assert filtered.matrix.shape == (2, 2)
+    assert filtered.matrix[0].tolist() == ["A", "C"]
+    assert filtered.matrix[1].tolist() == [1, 3]
+
+
 def test_filter_config_skip_and_use_modes():
     wb = Workbook()
     ws = wb.active
     ws.title = "Sheet1"
     ws.append(["id", "note", "skipme"])
     ws.append(["P1", "x", "skipme"])
-    ws.append(["P2", "y", "keep"])
+    ws.append(["P2", None, "keep"])
     raw = to_bytes(wb)
     xl = PyXL(io.BytesIO(raw), sheet=1)
+
+    # None cells are not matched by a FilterBlock looking for "None".
+    none_block = FilterBlock(refer_index=2, refer_name="None")
+    assert none_block.indices_mask(xl.matrix_filled[:, 1]).tolist() == [False, False, False]
 
     config = ExcelConfig(
         col_filter=FilterConfig(
@@ -120,13 +144,9 @@ def test_filter_config_rejects_non_positive_and_out_of_range_bounds():
     with pytest.raises(ValueError, match=r"column filter positions out of range 1\.\.3"):
         FilterConfig(axis="column", positions=[4]).indices(xl)
     with pytest.raises(ValueError, match=r"row filter marker row/column 4 is out of range 1\.\.3"):
-        FilterConfig(
-            axis="row", blocks=[FilterBlock(refer_index=4, refer_name="x")]
-        ).indices(xl)
+        FilterConfig(axis="row", blocks=[FilterBlock(refer_index=4, refer_name="x")]).indices(xl)
     with pytest.raises(ValueError, match=r"column filter marker row/column 4 is out of range 1\.\.3"):
-        FilterConfig(
-            axis="column", blocks=[FilterBlock(refer_index=4, refer_name="x")]
-        ).indices(xl)
+        FilterConfig(axis="column", blocks=[FilterBlock(refer_index=4, refer_name="x")]).indices(xl)
 
 
 def test_row_fill_rgb_reads_column_b():
@@ -144,11 +164,38 @@ def test_row_fill_rgb_reads_column_b():
 def test_na_tokens_become_nan():
     wb = Workbook()
     ws = wb.active
-    ws.append(["h1", "h2"])
-    ws.append(["x", "#N/A"])
+    ws.append(["h1", "h2", "h3"])
+    ws.append(["x", "#N/A", "#SPILL!"])
     xl = PyXL(io.BytesIO(to_bytes(wb)), sheet=1)
     matrix = PyExcel(xl, config=ExcelConfig(header_config=HeaderConfig())).matrix
     assert isinstance(matrix[1, 1], float) and np.isnan(matrix[1, 1])
+    assert isinstance(matrix[1, 2], float) and np.isnan(matrix[1, 2])
+    xl.close()
+
+
+def test_pyxl_trims_trailing_empty_rows_and_supports_context_manager():
+    wb = Workbook()
+    ws = wb.active
+    ws.append(["h1", "h2", "h3"])
+    ws.append(["a", 1, 2])
+    # Format a distant empty cell to inflate openpyxl's ws.max_row.
+    ws["A5000"].fill = PatternFill(fill_type="solid", start_color="FFFFFF00", end_color="FFFFFF00")
+    ws["Z1"].fill = PatternFill(fill_type="solid", start_color="FFFFFF00", end_color="FFFFFF00")
+    raw = to_bytes(wb)
+
+    with PyXL(raw, sheet=1) as xl:
+        assert xl.matrix_raw.shape == (2, 3)
+        assert xl.matrix_filled.shape == (2, 3)
+        assert len(xl.row_fill_rgb_1b) == 2
+
+    # Active merged cells keep their full span even when child cells are None.
+    wb_merge = Workbook()
+    ws_m = wb_merge.active
+    ws_m["A1"] = "group"
+    ws_m.merge_cells("A1:C3")
+    with PyXL(to_bytes(wb_merge), sheet=1) as xl_m:
+        assert xl_m.matrix_raw.shape == (3, 3)
+        assert xl_m.matrix_filled[2, 2] == "group"
 
 
 def test_to_frame_supports_single_and_block_headers():

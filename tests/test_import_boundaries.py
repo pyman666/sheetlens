@@ -1,4 +1,4 @@
-"""Guard the standalone boundary: no business service, web, DB, or Redis imports."""
+"""Verify the package has no service, web, database, or Redis imports."""
 
 from __future__ import annotations
 
@@ -42,6 +42,30 @@ def test_source_has_no_forbidden_imports():
     assert not (PACKAGE_DIR / "clients").exists()
 
 
+def test_source_has_no_provider_sdk_imports():
+    providers = {
+        "anthropic",
+        "google",
+        "httpx",
+        "litellm",
+        "openai",
+        "requests",
+        "urllib3",
+    }
+    bad: list[str] = []
+    for path in sorted(PACKAGE_DIR.rglob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name.split(".")[0] in providers:
+                        bad.append(f"{path.relative_to(ROOT)}: import {alias.name}")
+            elif isinstance(node, ast.ImportFrom):
+                if node.level == 0 and node.module and node.module.split(".")[0] in providers:
+                    bad.append(f"{path.relative_to(ROOT)}: from {node.module} import ...")
+    assert bad == []
+
+
 def test_package_imports_and_extracts_with_forbidden_modules_blocked():
     script = r"""
 import io
@@ -61,7 +85,7 @@ sys.meta_path.insert(0, Blocker())
 import sheetlens
 from openpyxl import Workbook
 
-assert sheetlens.__version__ == '0.1.0'
+assert isinstance(sheetlens.__version__, str) and sheetlens.__version__
 
 
 def workbook_bytes(rows):
@@ -111,6 +135,46 @@ wide_result = sheetlens.extract_wide(
 assert wide_result.rows == [
     {'partNo': 'P1', 'data': [{'date': '2026-01-05', 'qty': 4}]}
 ]
+"""
+    env = os.environ.copy()
+    src = str(ROOT / "src")
+    env["PYTHONPATH"] = src + os.pathsep + env.get("PYTHONPATH", "")
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=str(ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_optional_llm_layer_and_provider_sdks_are_lazy():
+    script = r"""
+import sys
+
+BLOCKED = {'httpx', 'openai', 'litellm', 'google', 'google.genai'}
+
+class Blocker:
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname in BLOCKED or fullname.split('.')[0] in BLOCKED:
+            raise ImportError('blocked: ' + fullname)
+        return None
+
+sys.meta_path.insert(0, Blocker())
+
+import sheetlens
+
+assert 'sheetlens.llm' not in sys.modules
+assert not BLOCKED.intersection(sys.modules)
+
+import sheetlens.llm as llm
+
+assert callable(llm.generate_spec)
+assert callable(llm.repair_config)
+assert callable(llm.extract_with_repair)
+assert not BLOCKED.intersection(sys.modules)
 """
     env = os.environ.copy()
     src = str(ROOT / "src")

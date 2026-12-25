@@ -28,10 +28,45 @@ jobs:
         run: uv sync --extra dev
 
       - name: Lint
-        run: uv run ruff check .
+        run: |
+          uv run ruff check .
+          uv run ruff format --check .
+
+      - name: Typecheck
+        run: uv run mypy src/sheetlens
 
       - name: Test
         run: uv run pytest
 
       - name: Build
         run: uv build
+
+      - name: Verify wheel contents
+        run: |
+          uv run python - <<'PY'
+          import glob
+          import zipfile
+
+          wheel = glob.glob("dist/*.whl")[0]
+          names = set(zipfile.ZipFile(wheel).namelist())
+          for required in ("sheetlens/py.typed", "sheetlens/llm/__init__.py"):
+              assert required in names, f"missing {required}"
+          assert any(n.endswith("/licenses/LICENSE") for n in names), "missing LICENSE"
+          print("wheel contents ok")
+          PY
+
+  test-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          python-version: "3.11"
+          enable-cache: true
+
+      - name: Install
+        run: uv sync --extra dev
+
+      - name: Test
+        run: uv run pytest

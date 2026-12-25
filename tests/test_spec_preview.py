@@ -272,3 +272,140 @@ def test_preview_total_row_warning_uses_warning_only():
     report = preview_spec(to_bytes(wb), spec)
     assert report.ok
     assert any(issue.code == "possible_total_rows" and issue.level == "warning" for issue in report.issues)
+
+
+def test_preview_warns_on_excel_serial_dates():
+    wb = Workbook()
+    ws = wb.active
+    ws.append(["零件号", "日期", "数量"])
+    ws.append(["P1", 46027, 5])
+    spec = LongSpec(
+        fields=[
+            FieldBinding(key="partNo", column="零件号"),
+            FieldBinding(key="date", column="日期"),
+            FieldBinding(key="qty", column="数量"),
+        ]
+    )
+    report = preview_spec(to_bytes(wb), spec)
+    assert report.ok
+    assert report.sample[0]["date"] == "2026-01-05"
+    assert any(issue.code == "excel_serial_dates" and issue.level == "warning" for issue in report.issues)
+
+
+def test_spec_rejects_invalid_strftime_directives_and_stray_percent():
+    binding = FieldBinding(key="date", column="日期")
+    for bad_format in ("%Q", "plain", "%", "2026-%"):
+        with pytest.raises(ValueError, match="date_format"):
+            LongSpec(fields=[binding], date_format=bad_format)
+
+
+def test_preview_warns_on_ambiguous_day_month_dates():
+    wb = Workbook()
+    ws = wb.active
+    ws.append(["零件号", "日期", "数量"])
+    ws.append(["P1", "05/01/2026", 1])
+    spec = LongSpec(
+        fields=[
+            FieldBinding(key="partNo", column="零件号"),
+            FieldBinding(key="date", column="日期"),
+            FieldBinding(key="qty", column="数量"),
+        ]
+    )
+    report = preview_spec(to_bytes(wb), spec)
+    assert report.ok
+    assert any(issue.code == "ambiguous_dates" and issue.level == "warning" for issue in report.issues)
+
+
+def test_preview_wide_flags_skipped_non_numeric_cells_and_strict_mode():
+    wb = Workbook()
+    ws = wb.active
+    ws.append(["零件号", "2026-01-05", "2026-01-06"])
+    ws.append(["P1", "abc", 7])
+    spec = WideSpec(
+        header_row=1,
+        var_pattern=r"^20\d{2}-\d{2}-\d{2}$",
+        fields=[FieldBinding(key="partNo", column="零件号")],
+    )
+    raw = to_bytes(wb)
+    report = preview_spec(raw, spec)
+    assert report.ok
+    assert report.skipped_cells == 1
+    assert report.meta["skipped_cells"] == 1
+    assert any(issue.code == "non_numeric_value_cells" and issue.level == "warning" for issue in report.issues)
+
+    strict = preview_spec(raw, spec, strict_values=True)
+    assert not strict.ok
+    assert strict.skipped_cells == 1
+    assert any(issue.code == "non_numeric_value_cells" and issue.level == "error" for issue in strict.issues)
+
+
+def test_preview_wide_normalizes_serial_headers_and_warns():
+    wb = Workbook()
+    ws = wb.active
+    ws.append(["零件号", 45000])
+    ws.append(["P1", 7])
+    spec = WideSpec(
+        header_row=1,
+        var_pattern=r"^20\d{2}-\d{2}-\d{2}$",
+        fields=[FieldBinding(key="partNo", column="零件号")],
+    )
+    report = preview_spec(to_bytes(wb), spec)
+    assert report.ok
+    assert report.sample[0]["data"] == [{"date": "2023-03-15", "qty": 7}]
+    assert any(issue.code == "excel_serial_dates" and issue.level == "warning" for issue in report.issues)
+
+
+def test_preview_warns_on_uncached_formula_cells_when_enabled():
+    wb = Workbook()
+    ws = wb.active
+    ws.append(["零件号", "2026-01-05", "2026-01-06"])
+    ws.append(["P1", "=1+1", 5])
+    spec = WideSpec(
+        header_row=1,
+        var_pattern=r"^20\d{2}-\d{2}-\d{2}$",
+        fields=[FieldBinding(key="partNo", column="零件号")],
+    )
+    raw = to_bytes(wb)
+    default_report = preview_spec(raw, spec)
+    assert default_report.ok
+    assert "uncached_formula_cells" not in default_report.meta
+
+    checked = preview_spec(raw, spec, check_formulas=True)
+    assert checked.ok
+    assert checked.meta["uncached_formula_cells"] == 1
+    assert any(issue.code == "uncached_formula_cells" and issue.level == "warning" for issue in checked.issues)
+
+
+def test_preview_wide_total_row_uses_primary_id_field():
+    wb = Workbook()
+    ws = wb.active
+    ws.append(["分组", "零件号", "2026-01-05"])
+    ws.append(["G1", "合计", 10])
+    spec = WideSpec(
+        header_row=1,
+        primary_id="partNo",
+        var_pattern=r"^20\d{2}-\d{2}-\d{2}$",
+        fields=[
+            FieldBinding(key="group", column="分组"),
+            FieldBinding(key="partNo", column="零件号"),
+        ],
+    )
+    report = preview_spec(to_bytes(wb), spec)
+    assert report.ok
+    assert any(issue.code == "possible_total_rows" and issue.level == "warning" for issue in report.issues)
+
+
+def test_preview_does_not_swallow_unexpected_internal_errors(monkeypatch):
+    import sheetlens.preview as preview_module
+
+    def boom(*args, **kwargs):
+        raise KeyError("unexpected key")
+
+    monkeypatch.setattr(preview_module, "try_extract_long", boom)
+    with pytest.raises(KeyError, match="unexpected key"):
+        preview_spec(long_workbook_bytes(), long_spec())
+
+
+def test_compile_config_repair_prompt_is_english():
+    cfg = compile_config("demo", long_spec())
+    assert "Output field contract is owned by the caller" in cfg.repair_prompt

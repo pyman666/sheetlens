@@ -87,14 +87,28 @@ def test_cli_errors_return_nonzero_with_json(capsys, tmp_path):
 
 def test_cli_preview_failure_returns_one_and_prints_report(capsys):
     # The wide spec points at sheet "需求", which does not exist in the long demo workbook.
-    assert main(
-        [
-            "preview",
-            str(EXAMPLES / "demo_long.xlsx"),
-            "--spec",
-            str(EXAMPLES / "wide_spec.json"),
-        ]
-    ) == 1
+    assert (
+        main(
+            [
+                "preview",
+                str(EXAMPLES / "demo_long.xlsx"),
+                "--spec",
+                str(EXAMPLES / "wide_spec.json"),
+            ]
+        )
+        == 1
+    )
     report = json.loads(capsys.readouterr().out)
     assert report["ok"] is False
     assert report["issues"][0]["code"] == "parse_failed"
+
+
+def test_cli_version_flag(capsys):
+    import pytest
+
+    from sheetlens import __version__
+
+    with pytest.raises(SystemExit) as exc_info:
+        main(["--version"])
+    assert exc_info.value.code == 0
+    assert __version__ in capsys.readouterr().out
