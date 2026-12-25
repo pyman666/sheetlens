@@ -85,11 +85,9 @@ All demo workbooks in this repository are synthetic and fictional.
 ## Quickstart
 
 ```bash
-# Once published to PyPI:
 pip install sheetlens
-
-# Or install directly from GitHub:
-pip install git+https://github.com/pyman666/sheetlens.git
+# or
+uv add sheetlens
 ```
 
 The package has no provider SDK dependencies. The optional

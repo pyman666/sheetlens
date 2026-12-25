@@ -60,14 +60,12 @@
 
 ## 安装
 
-需要 Python 3.11 及以上。发布到 PyPI 后可通过 pip 安装，或直接从 GitHub 安装：
+需要 Python 3.11 及以上：
 
 ```bash
-# 发布到 PyPI 后：
 pip install sheetlens
-
-# 或直接从 GitHub 安装：
-pip install git+https://github.com/pyman666/sheetlens.git
+# 或
+uv add sheetlens
 ```
 
 包本身不依赖任何 provider SDK。可选的 `sheetlens.llm` 层也没有
