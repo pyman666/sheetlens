@@ -2,6 +2,23 @@
 
 All notable changes to `sheetlens` are documented in this file.
 
+## 0.2.1
+
+### Added
+
+- `ExtractionResult.override` returns the validated `ConfigOverride` produced by `extract_with_repair` when `via == "llm_repair"`.
+- Optional `max_rows` / `max_cols` bounds on `PyXL` to reject oversized sheets before matrix materialization.
+- `RepairPolicy.context_sections` accepts plain strings alongside dynamic callables.
+- Early repair-wiring invariant validation in `SheetSpec.__post_init__`.
+
+### Fixed
+
+- Wide multi-level `block` headers now resolve the leaf row by highest row number regardless of dictionary key order and reject duplicate block row numbers.
+- `repair_with_spec` aborts immediately on `WorkbookReadError` during replay instead of feeding read errors back to the model.
+- Consistent whitespace-trimmed Excel error token clearing across `long` and `wide` matrices.
+- `PyXL.row_fill_rgb_1b` avoids materializing empty column-B cells on sparse sheets, and worksheet trimming uses public `cell.value` with shape guards.
+- Fixed relative `LICENSE` link and install instructions on PyPI README, and added `Changelog` project URL.
+
 ## 0.2.0
 
 ### Added
