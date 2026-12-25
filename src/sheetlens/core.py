@@ -384,7 +384,7 @@ class PyExcel:
 
         mat = mat[np.ix_(row_idx, col_idx)]
         if mat.size:
-            mask = np.frompyfunc(is_excel_error, 1, 1)(mat).astype(bool)
+            mask = np.asarray(np.frompyfunc(is_excel_error, 1, 1)(mat), dtype=bool)
             if mask.any():
                 mat[mask] = np.nan
         return mat
