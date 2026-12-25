@@ -11,10 +11,10 @@ from typing import Any, TypeVar
 
 from pydantic import BaseModel, ValidationError
 
+from .._validation import validate_positive_int
 from ..errors import LLMClientError, LLMGenerationError
 from ._loop import (
     _ask,
-    _check_positive_int,
     _check_timeout,
     _ensure_chat_client,
     _text_emitter,
@@ -119,7 +119,7 @@ async def complete_structured(
     ``max_attempts`` turns.
     """
     client = _ensure_chat_client(client)
-    max_attempts = _check_positive_int(max_attempts, "max_attempts")
+    max_attempts = validate_positive_int(max_attempts, "max_attempts")
     timeout = _check_timeout(timeout)
     emit_text = _text_emitter(on_text)
 

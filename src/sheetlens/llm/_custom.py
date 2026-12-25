@@ -3,27 +3,15 @@
 from __future__ import annotations
 
 import asyncio
-import inspect
 from collections.abc import Callable, Sequence
 from typing import Any
 
+from .._validation import validate_positive_int
 from ..custom import CustomExcelConfig, CustomExtractionResult, _validate_custom_rows, try_extract_custom
 from ..errors import ExtractionFailure
-from ._loop import _check_on_text, _check_positive_int, _check_timeout, _ensure_chat_client
+from ._loop import _check_on_text, _check_timeout, _emit_event, _ensure_chat_client
 from ._protocol import ChatClient
 from ._structured import complete_structured
-
-
-async def _emit_event(
-    on_event: Callable[[str, dict[str, Any]], Any] | None,
-    event_type: str,
-    payload: dict[str, Any],
-) -> None:
-    if on_event is None:
-        return
-    pending = on_event(event_type, payload)
-    if inspect.isawaitable(pending):
-        await pending
 
 
 async def extract_custom_with_plan(
@@ -43,7 +31,7 @@ async def extract_custom_with_plan(
 ) -> CustomExtractionResult:
     """Run ``config.executor.try_python`` first, falling back to structured LLM planning."""
     _ensure_chat_client(client)
-    max_attempts = _check_positive_int(max_attempts, "max_attempts")
+    max_attempts = validate_positive_int(max_attempts, "max_attempts")
     timeout = _check_timeout(timeout)
     _check_on_text(on_text)
 

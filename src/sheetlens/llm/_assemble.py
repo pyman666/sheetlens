@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import inspect
 import io
 import json
 from collections.abc import Callable, Mapping, Sequence
@@ -13,71 +12,29 @@ from typing import Any
 from openpyxl import load_workbook
 from pydantic import BaseModel, ValidationError
 
+from .._validation import validate_positive_int
 from ..assembler import (
     AssemblyResult,
     SheetRepairSpec,
     SheetSpec,
     _finalize_assembly,
     _match_all_sheets,
-    find_sheet,
+    _parse_sheet_step,
 )
 from ..errors import ExtractionError, ExtractionFailure, LLMRepairError, WorkbookReadError
 from ..overrides import ConfigOverride
 from ._loop import (
     ToolOutcome,
     _check_on_text,
-    _check_positive_int,
     _check_timeout,
+    _emit_event,
     _ensure_chat_client,
     relax_structured_values,
     run_tool_loop,
     tool_definition,
 )
+from ._prompts import _default_is_repairable, _failure_details, _language_section
 from ._protocol import ChatClient
-
-_LANGUAGE_NAMES = {
-    "zh": "中文",
-    "zh-cn": "中文",
-    "zh-hans": "中文",
-    "en": "English",
-    "en-us": "English",
-}
-
-
-def _language_section(code: str) -> str:
-    if code.strip().lower().startswith("en"):
-        return (
-            "# User-facing prose\n"
-            "Write user-facing summaries and explanations in English; keep them short "
-            "and do not output JSON or technical details."
-        )
-    name = _LANGUAGE_NAMES.get(code.strip().lower(), code.strip())
-    return f"# 面向用户的说明\n请使用{name}书写面向用户的总结与解释，保持简短；不要输出 JSON 或技术细节。"
-
-
-def _default_is_repairable(failure: BaseException | str) -> bool:
-    if isinstance(failure, ExtractionFailure):
-        return failure.repairable
-    return True
-
-
-def _failure_details(failure: BaseException | str) -> tuple[str, dict[str, Any]]:
-    if isinstance(failure, ExtractionError):
-        reason = failure.reason
-        ctx = dict(getattr(failure, "ctx", None) or {})
-    elif isinstance(failure, BaseException):
-        reason = str(failure) or type(failure).__name__
-        raw_ctx = getattr(failure, "ctx", None)
-        ctx = dict(raw_ctx) if isinstance(raw_ctx, dict) else {}
-    elif isinstance(failure, str):
-        reason = failure.strip()
-        ctx = {}
-    else:
-        raise TypeError("failure must be an exception or a reason string")
-    reason = str(reason).strip()
-    if not reason:
-        raise ValueError("failure reason must not be empty")
-    return reason, ctx
 
 
 @dataclass
@@ -88,18 +45,6 @@ class SheetRepairResult:
     override: ConfigOverride
     rows: list[dict[str, Any]]
     meta: Any = None
-
-
-async def _emit_event(
-    on_event: Callable[[str, dict[str, Any]], Any] | None,
-    event_type: str,
-    payload: dict[str, Any],
-) -> None:
-    if on_event is None:
-        return
-    pending = on_event(event_type, payload)
-    if inspect.isawaitable(pending):
-        await pending
 
 
 async def repair_with_spec(
@@ -130,8 +75,8 @@ async def repair_with_spec(
         raise failure
     _ensure_chat_client(client)
     reason, ctx = _failure_details(failure)
-    max_rounds = _check_positive_int(max_rounds, "max_rounds")
-    max_tool_calls = _check_positive_int(
+    max_rounds = validate_positive_int(max_rounds, "max_rounds")
+    max_tool_calls = validate_positive_int(
         max_rounds if max_tool_calls is None else max_tool_calls,
         "max_tool_calls",
     )
@@ -201,7 +146,7 @@ async def repair_with_spec(
                 "ctx": dict(getattr(exc, "ctx", None) or {}),
                 "hint": "Adjust the override using the failure reason and retry.",
             }
-            if isinstance(exc, ExtractionFailure) and not is_repairable(exc):
+            if isinstance(exc, WorkbookReadError) or (isinstance(exc, ExtractionFailure) and not is_repairable(exc)):
                 payload["fatal"] = True
                 return ToolOutcome(result=payload, abort=exc)
             return ToolOutcome(result=payload)
@@ -231,8 +176,7 @@ async def repair_with_spec(
         "returns {ok, rows} or {ok, error, ctx}.",
         spec.override_schema.model_json_schema(),
     )
-    result: SheetRepairResult
-    result, _ = await run_tool_loop(
+    result: SheetRepairResult = await run_tool_loop(
         client=client,
         system_prompt="\n\n".join(sections),
         user_prompt=user_prompt,
@@ -277,45 +221,15 @@ async def assemble_with_repair(
         await _emit_event(on_event, "sheet_match", {"matches": sheet_matches})
 
         for spec in sheet_specs:
-            ws = find_sheet(wb, spec.name)
-            failure: ExtractionFailure | None = None
-            if ws is None:
-                if not spec.required:
-                    entry = {"sheet": spec.name, "reason": "optional sheet not found"}
-                    skipped.append(entry)
-                    await _emit_event(on_event, "sheet_skipped", entry)
-                    continue
-                missing_err = ExtractionFailure(
-                    f"Missing required sheet: {spec.name!r}; available: {wb.sheetnames}",
-                    ctx={"required_sheet": spec.name, "sheets": list(wb.sheetnames)},
-                    repairable=spec.sheet_repair,
-                )
-                if not (spec.sheet_repair and spec.build_repair_spec is not None and spec.repair_config is not None):
-                    raise missing_err
-                failure = missing_err
-            else:
-                try:
-                    spec.parse(ws, acc, run_ctx)
-                    continue
-                except ExtractionFailure as exc:
-                    if not exc.repairable:
-                        raise
-                    if not spec.required:
-                        entry = {"sheet": spec.name, "reason": exc.reason}
-                        skipped.append(entry)
-                        await _emit_event(on_event, "sheet_skipped", entry)
-                        continue
-                    if spec.build_repair_spec is None or spec.repair_config is None:
-                        raise
-                    failure = exc
-                except Exception as exc:
-                    if not spec.required:
-                        entry = {"sheet": spec.name, "reason": f"{type(exc).__name__}: {exc}"}
-                        skipped.append(entry)
-                        await _emit_event(on_event, "sheet_skipped", entry)
-                        continue
-                    raise RuntimeError(f"Sheet {spec.name!r} extractor error: {type(exc).__name__}: {exc}") from exc
+            skipped_entry, failure = _parse_sheet_step(wb, spec, acc, run_ctx, allow_repair=True)
+            if skipped_entry is not None:
+                skipped.append(skipped_entry)
+                await _emit_event(on_event, "sheet_skipped", skipped_entry)
+                continue
+            if failure is None:
+                continue
 
+            assert spec.build_repair_spec is not None and spec.merge_repaired is not None
             via = "llm_repair"
             await _emit_event(
                 on_event,
@@ -335,11 +249,6 @@ async def assemble_with_repair(
                 context_sections=context_sections,
                 on_text=on_text,
             )
-            if spec.merge_repaired is None:
-                raise ExtractionFailure(
-                    f"Sheet {spec.name!r} has no merge_repaired callback",
-                    repairable=False,
-                )
             spec.merge_repaired(acc, repaired)
 
         return _finalize_assembly(

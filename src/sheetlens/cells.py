@@ -45,6 +45,11 @@ def _py_scalar(value: Any) -> Any:
     return value
 
 
+def is_excel_error(value: object) -> bool:
+    """Return True when ``value`` is a known Excel formula error token."""
+    return isinstance(value, str) and value.strip() in EXCEL_ERRORS
+
+
 def is_nullish(value: object) -> bool:
     """Return True for None / NaN / NaT / blank strings / Excel error tokens."""
     if value is None:

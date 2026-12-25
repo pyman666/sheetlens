@@ -11,6 +11,7 @@ from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Any, TypeVar
 
+from .._validation import validate_positive_int
 from ..errors import LLMClientError
 from ._protocol import ChatClient, ChatResponse
 
@@ -71,10 +72,16 @@ def _ensure_chat_client(client: Any) -> ChatClient:
     return client
 
 
-def _check_positive_int(value: Any, name: str) -> int:
-    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
-        raise ValueError(f"{name} must be a positive integer, got {value!r}")
-    return value
+async def _emit_event(
+    on_event: Callable[[str, dict[str, Any]], Any] | None,
+    event_type: str,
+    payload: dict[str, Any],
+) -> None:
+    if on_event is None:
+        return
+    pending = on_event(event_type, payload)
+    if inspect.isawaitable(pending):
+        await pending
 
 
 def _check_timeout(value: Any) -> float | None:
@@ -217,15 +224,15 @@ async def run_tool_loop(
     timeout: float | None,
     error_factory: ErrorFactory,
     on_text: Callable[[str], Any] | None = None,
-) -> tuple[T, list[dict[str, Any]]]:
+) -> T:
     """Run a bounded tool-calling loop until a handler returns ``stop``.
 
     ``error_factory(message, attempts)`` builds the layer-specific exception
     when the turn, tool-call, or timeout budget is exhausted.
     """
     client = _ensure_chat_client(client)
-    max_turns = _check_positive_int(max_turns, "max_turns")
-    max_tool_calls = _check_positive_int(max_tool_calls, "max_tool_calls")
+    max_turns = validate_positive_int(max_turns, "max_turns")
+    max_tool_calls = validate_positive_int(max_tool_calls, "max_tool_calls")
     timeout = _check_timeout(timeout)
     emit_text = _text_emitter(on_text)
 
@@ -293,7 +300,7 @@ async def run_tool_loop(
                     if outcome is not None and outcome.abort is not None:
                         raise outcome.abort
                     if outcome is not None and outcome.stop is not _NO_STOP:
-                        return outcome.stop, attempts
+                        return outcome.stop
                     messages.append(
                         {
                             "role": "tool",

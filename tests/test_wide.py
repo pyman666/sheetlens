@@ -671,3 +671,47 @@ def test_wide_duplicate_id_with_all_null_dynamic_cells_still_fails():
     assert exc_info.value.repairable is False
     assert exc_info.value.ctx["first_row"] == 2
     assert exc_info.value.ctx["duplicate_row"] == 3
+
+
+def test_wide_block_leaf_row_is_order_independent_and_rejects_duplicate_rows():
+    wb = Workbook()
+    ws = wb.active
+    ws["A1"] = "车型A"
+    ws.merge_cells("A1:D1")
+    ws.append(["零件号", "说明", "2026-03-01", "2026-03-02"])
+    ws.append(["P1", "件A", 10, 20])
+    raw = to_bytes(wb)
+
+    spec_asc = WideSpec(
+        sheet=1,
+        header_row=2,
+        data_start_row=3,
+        block={"车型": 1, "date": 2},
+        var_pattern=r"^2026-\d{2}-\d{2}$",
+        fields=[
+            FieldBinding(key="partNo", column="零件号"),
+            FieldBinding(key="carModel", column="车型"),
+            FieldBinding(key="note", column="说明", required=False),
+        ],
+    )
+    spec_desc = spec_asc.model_copy(update={"block": {"date": 2, "车型": 1}})
+    assert (
+        extract_wide(raw, compile_config("desc", spec_desc)).rows
+        == extract_wide(raw, compile_config("asc", spec_asc)).rows
+    )
+
+    with pytest.raises(ValueError, match="must be unique"):
+        HeaderConfig(rows=2, row=2, block={"a": 1, "b": 1})
+    with pytest.raises(ValueError, match="must be unique"):
+        WideConfigOverride(reason="dup block row", block={"a": 1, "b": 1})
+    with pytest.raises(ValueError, match="must be unique"):
+        WideSpec(
+            sheet=1,
+            header_row=2,
+            data_start_row=3,
+            block={"a": 1, "b": 1},
+            var_pattern=r"^2026-",
+            fields=[FieldBinding(key="partNo", column="零件号")],
+        )
+    with pytest.raises(TypeError, match="ExcelConfig"):
+        WideExcelConfig(id_map={"零件号": "partNo"}, excel_config={}, var_pattern=r"^2026-")  # type: ignore[arg-type]

@@ -33,6 +33,7 @@ dependencies = [
 [project.urls]
 Homepage = "https://github.com/pyman666/sheetlens"
 Repository = "https://github.com/pyman666/sheetlens"
+Changelog = "https://github.com/pyman666/sheetlens/blob/main/CHANGELOG.md"
 Issues = "https://github.com/pyman666/sheetlens/issues"
 
 [project.optional-dependencies]

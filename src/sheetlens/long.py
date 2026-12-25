@@ -10,7 +10,7 @@ from __future__ import annotations
 import io
 import re
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from typing import Annotated, Any
 
@@ -19,7 +19,7 @@ from openpyxl import load_workbook
 from pydantic import Field
 
 from ._mapping import rename_mapping, validate_mapping
-from .cells import EXCEL_ERRORS, clean_cell, header_text, to_json_value
+from .cells import clean_cell, header_text, is_excel_error, to_json_value
 from .dates import NormalizeReport, excel_serial_window, normalize_column, validate_date_format
 from .errors import ExtractionFailure, WorkbookReadError
 from .models import ExtractionResult
@@ -64,6 +64,8 @@ class LongExcelConfig:
     pd_kwargs: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
+        if not isinstance(self.pd_kwargs, Mapping):
+            raise TypeError(f"pd_kwargs must be a mapping, got {type(self.pd_kwargs).__name__}")
         self.pd_kwargs = dict(self.pd_kwargs)
         if not self.label.strip():
             raise ValueError("label must not be empty")
@@ -135,12 +137,6 @@ def apply_long_override(config: LongExcelConfig, override: ConfigOverride) -> Lo
     return replace(config, **kw)
 
 
-def _sheet_sel(config: LongExcelConfig) -> int | str:
-    """Convert pandas 0-based sheet_name into PyXL's 1-based-or-name selector."""
-    sheet = config.pd_kwargs.get("sheet_name", 0)
-    return sheet + 1 if isinstance(sheet, int) else sheet
-
-
 def _normalize_and_build_rows(
     df: pd.DataFrame,
     *,
@@ -166,7 +162,7 @@ def _clear_excel_errors(frame: pd.DataFrame) -> pd.DataFrame:
     for col_idx in range(frame.shape[1]):
         series = frame.iloc[:, col_idx]
         if series.dtype == object or pd.api.types.is_string_dtype(series):
-            mask = series.map(lambda v: isinstance(v, str) and v.strip() in EXCEL_ERRORS)
+            mask = series.map(is_excel_error)
             if mask.any():
                 series = series.mask(mask)
                 changed = True
@@ -323,6 +319,16 @@ def try_extract_long(
     """
     normalized_map = {k.strip(): v for k, v in config.column_map.items()}
     expected_set = set(normalized_map)
+    sheet_name = config.pd_kwargs.get("sheet_name", 0)
+    base_ctx: dict[str, Any] = {
+        "columns": list(config.column_map.keys()),
+        "header_row": config.header_row,
+        "sheet_name": sheet_name,
+    }
+
+    def _fail(reason: str, **extra: Any) -> ExtractionFailure:
+        return ExtractionFailure(reason, ctx={**base_ctx, **extra})
+
     _check_names_duplicates(config)
 
     try:
@@ -335,18 +341,11 @@ def try_extract_long(
         if isinstance(exc, ValueError):
             missing = _missing_header_columns(raw, config)
             if missing:
-                raise ExtractionFailure(
+                raise _fail(
                     f"Header row {config.header_row} is missing configured columns: {missing}",
-                    ctx={
-                        "columns": list(config.column_map.keys()),
-                        "missing": missing,
-                        "header_row": config.header_row,
-                        "sheet_name": config.pd_kwargs.get("sheet_name", 0),
-                    },
+                    missing=missing,
                 ) from exc
-        raise WorkbookReadError(
-            f"Failed to read Excel (sheet={config.pd_kwargs.get('sheet_name', 0)!r}): {type(exc).__name__}: {exc}"
-        ) from exc
+        raise WorkbookReadError(f"Failed to read Excel (sheet={sheet_name!r}): {type(exc).__name__}: {exc}") from exc
 
     raw_cols = [header_text(col) or str(col).strip() for col in df.columns]
     dup_bases: set[str] = set()
@@ -380,15 +379,10 @@ def try_extract_long(
 
     if dup_bases:
         duplicates = [col for col in config.column_map if col.strip() in dup_bases]
-        raise ExtractionFailure(
+        raise _fail(
             f"Header row {config.header_row} contains duplicate configured columns: {duplicates}",
-            ctx={
-                "columns": list(config.column_map.keys()),
-                "duplicate_columns": duplicates,
-                "actual_columns": present_headers or raw_cols,
-                "header_row": config.header_row,
-                "sheet_name": config.pd_kwargs.get("sheet_name", 0),
-            },
+            duplicate_columns=duplicates,
+            actual_columns=present_headers or raw_cols,
         )
 
     if configured_dot_cols and present_headers is not None:
@@ -397,15 +391,10 @@ def try_extract_long(
             col for col in config.column_map if col.strip() in configured_dot_cols and col.strip() not in raw_header_set
         ]
         if missing_literal_dots:
-            raise ExtractionFailure(
+            raise _fail(
                 f"Header row {config.header_row} is missing configured columns: {missing_literal_dots}",
-                ctx={
-                    "columns": list(config.column_map.keys()),
-                    "missing": missing_literal_dots,
-                    "actual_columns": present_headers,
-                    "header_row": config.header_row,
-                    "sheet_name": config.pd_kwargs.get("sheet_name", 0),
-                },
+                missing=missing_literal_dots,
+                actual_columns=present_headers,
             )
 
     df = _clear_excel_errors(df)
@@ -413,38 +402,20 @@ def try_extract_long(
     df.columns = raw_cols
     missing_after = [col for col in config.column_map if col.strip() not in set(df.columns)]
     if missing_after and len(df.columns) > 0:
-        raise ExtractionFailure(
+        raise _fail(
             f"Header row {config.header_row} is missing configured columns: {missing_after}",
-            ctx={
-                "columns": list(config.column_map.keys()),
-                "missing": missing_after,
-                "header_row": config.header_row,
-                "sheet_name": config.pd_kwargs.get("sheet_name", 0),
-            },
+            missing=missing_after,
         )
     if df.empty:
         if missing_after:
             present_headers = _inspect_raw_header(raw, config)
             if present_headers:
-                raise ExtractionFailure(
+                raise _fail(
                     f"Header row {config.header_row} is missing configured columns: {missing_after}",
-                    ctx={
-                        "columns": list(config.column_map.keys()),
-                        "missing": missing_after,
-                        "actual_columns": present_headers,
-                        "header_row": config.header_row,
-                        "sheet_name": config.pd_kwargs.get("sheet_name", 0),
-                    },
+                    missing=missing_after,
+                    actual_columns=present_headers,
                 )
-        raise ExtractionFailure(
-            f"No data rows found below header row {config.header_row}",
-            ctx={
-                "columns": list(config.column_map.keys()),
-                "header_row": config.header_row,
-                "sheet_name": config.pd_kwargs.get("sheet_name", 0),
-                "total_rows": 0,
-            },
-        )
+        raise _fail(f"No data rows found below header row {config.header_row}", total_rows=0)
     ordered_src = [col.strip() for col in config.column_map]
     df = df[ordered_src].rename(columns=normalized_map)
     rows, report = _normalize_and_build_rows(df, config=config)

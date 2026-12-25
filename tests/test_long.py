@@ -457,3 +457,11 @@ def test_long_config_copies_pd_kwargs():
     assert cfg.pd_kwargs is not raw_kwargs
     assert not isinstance(raw_kwargs["names"], list)
     assert cfg.pd_kwargs["names"] == ["日期"]
+
+    with pytest.raises(TypeError, match="pd_kwargs"):
+        LongExcelConfig(
+            column_map={"日期": "date"},
+            date_column="日期",
+            target_date_format="%Y-%m-%d",
+            pd_kwargs=[("header", 0)],  # type: ignore[arg-type]
+        )

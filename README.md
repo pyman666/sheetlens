@@ -193,6 +193,7 @@ ExtractionResult(
     rows=[...],  # JSON-safe plain dicts
     via="python",  # deterministic path; extract_with_repair may return "llm_repair"
     meta={...},  # date report / dynamic column count
+    override=None,  # validated ConfigOverride when via == "llm_repair"
 )
 ```
 
@@ -265,9 +266,10 @@ A spec is validated JSON with a `layout` discriminator.
 - `var_pattern`: regex matched against each non-id header cell to find dynamic
   value columns.
 - `block`: optional multi-level header map, e.g. `{"车型": 1, "date": 2}`
-  (dimension name -> clean-matrix row). A block dimension name can be used as
-  an id field column; inline id columns must appear once on the sheet (not
-  repeated inside each block group).
+  (dimension name -> unique clean-matrix row; dictionary order does not matter,
+  the lowest row number is the outer level and the highest is the leaf header).
+  A block dimension name can be used as an id field column; inline id columns
+  must appear once on the sheet (not repeated inside each block group).
 - `var_header_rows`: optional clean-matrix row numbers concatenated with `/`
   to form each `var_value`.
 - `var_name` / `value_name`: keys inside each `data` item (defaults `date` / `qty`).
@@ -295,8 +297,11 @@ Domain field catalogs belong in the consuming service.
 
 - Reads values with `openpyxl(..., data_only=True)` in the wide clean-matrix
   pipeline; merged regions are filled into child cells when needed, and
-  trailing all-empty rows and columns are trimmed. `PyXL` supports `close()`
-  and context-manager usage (`with PyXL(...) as xl:`).
+  trailing all-empty rows and columns are trimmed. `PyXL` supports `close()`,
+  context-manager usage (`with PyXL(...) as xl:`), and optional `max_rows` /
+  `max_cols` limits to reject oversized sheets before matrix materialization.
+  Applications accepting untrusted uploads should enforce file-size limits at
+  the upload boundary before calling `sheetlens`.
 - Formula cells depend on cached values stored by Excel: under `data_only=True`,
   a formula without a cached value (such as one written programmatically without
   saving in Excel) reads as `None`. Pass `check_formulas=True` to `preview_spec`
@@ -328,9 +333,14 @@ Domain field catalogs belong in the consuming service.
 
 ### Long extraction
 
-1. `pandas.read_excel` with the declared columns and 0-based pandas options.
-   Header labels are stripped of leading/trailing whitespace; hidden rows are
-   preserved by long extraction (unlike wide clean-matrix extraction).
+1. `pandas.read_excel` with the declared columns and 0-based pandas options
+   (single integer `header` row only; `header=None` and multi-level
+   `header=[0, 1]` are not supported). `pd_kwargs` is an escape hatch for
+   direct `LongExcelConfig` callers; custom `skiprows` / `names` overrides sit
+   outside `LongConfigOverride`'s standard 1-based `header_row` repair
+   coordinates. Header labels are stripped of leading/trailing whitespace;
+   hidden rows are preserved by long extraction (unlike wide clean-matrix
+   extraction).
 2. Duplicate configured columns (including `names` and `skiprows` inputs) are
    detected and rejected while distinguishing literal `<col>.<N>` column names
    from pandas deduplication suffixes. Normal extraction reads the workbook once
@@ -534,6 +544,7 @@ from sheetlens.llm import extract_with_repair
 
 result = await extract_with_repair(raw_workbook_bytes, config, client=chat)
 print(result.via)  # "python" (zero model calls) or "llm_repair"
+print(result.override)  # None on python path; replayable ConfigOverride on llm_repair
 ```
 
 Repair semantics:
@@ -831,4 +842,4 @@ During `0.x` releases:
 
 ## License
 
-[MIT](LICENSE)
+[MIT](https://github.com/pyman666/sheetlens/blob/main/LICENSE)

@@ -7,6 +7,7 @@ from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, field_validator, model_validator
 
+from ._validation import validate_block_rows, validate_sheet_selector
 from .core import ExcelConfig, HeaderConfig
 from .dates import validate_date_format
 from .long import LongExcelConfig
@@ -16,25 +17,9 @@ Layout = Literal["long", "wide"]
 
 _KEY_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
 _LABEL_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
-_RESERVED_KEYS = {
-    "data",
-    "model_config",
-    "model_fields",
-    "model_computed_fields",
-    "model_extra",
-    "model_fields_set",
-    "schema",
-    "model_json_schema",
-    "model_validate",
-    "model_dump",
-    "model_copy",
-    "copy",
-    "dict",
-    "json",
-    "construct",
-    "validate",
-    "fields",
-}
+_RESERVED_KEYS: frozenset[str] = frozenset(
+    {"data", "fields", "schema"} | {name for name in dir(BaseModel) if not name.startswith("_")}
+)
 _MAX_FIELDS = 64
 _PositiveInt = Annotated[int, Field(strict=True, ge=1)]
 _DataStartRow = Annotated[int, Field(strict=True, ge=2)]
@@ -112,18 +97,7 @@ class _SpecBase(BaseModel):
 
     @model_validator(mode="after")
     def validate_common(self) -> _SpecBase:
-        if isinstance(self.sheet, bool):
-            raise ValueError("sheet must be a 1-based positive integer or a non-empty sheet name")
-        if isinstance(self.sheet, int) and self.sheet < 1:
-            raise ValueError("sheet index must be a 1-based positive integer")
-        if isinstance(self.sheet, str) and not self.sheet.strip():
-            raise ValueError("sheet name must not be empty")
-        validate_fields(
-            self.layout,  # type: ignore[attr-defined]
-            self.fields,
-            var_name=getattr(self, "var_name", None),
-            value_name=getattr(self, "value_name", None),
-        )
+        validate_sheet_selector(self.sheet)
         return self
 
 
@@ -137,6 +111,7 @@ class LongSpec(_SpecBase):
 
     @model_validator(mode="after")
     def validate_long(self) -> LongSpec:
+        validate_fields("long", self.fields)
         if self.date_key not in {field.key for field in self.fields}:
             raise ValueError(f"date_key={self.date_key!r} must match one of the declared field keys")
         validate_date_format(self.date_format)
@@ -169,6 +144,7 @@ class WideSpec(_SpecBase):
             raise ValueError("var_name and value_name must not be blank")
         if self.var_name == self.value_name:
             raise ValueError("var_name and value_name must differ")
+        validate_fields("wide", self.fields, var_name=self.var_name, value_name=self.value_name)
         if self.data_start_row is not None and self.data_start_row <= self.header_row:
             raise ValueError("data_start_row must be greater than header_row")
         try:
@@ -180,9 +156,8 @@ class WideSpec(_SpecBase):
             raise ValueError(f"primary_id={self.primary_id!r} must match one of the declared field keys")
         data_start = self.data_start_row or self.header_row + 1
         if self.block:
+            validate_block_rows(self.block)
             for name, row in self.block.items():
-                if not name.strip():
-                    raise ValueError("block dimension names must not be empty")
                 if not 1 <= row < data_start:
                     raise ValueError(f"block row for {name!r} must be inside the header region 1..{data_start - 1}")
             primary_key = self.primary_id or self.fields[0].key

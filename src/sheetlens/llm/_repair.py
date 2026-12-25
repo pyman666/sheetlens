@@ -12,6 +12,7 @@ from typing import Any
 import numpy as np
 from openpyxl import load_workbook
 
+from .._validation import validate_positive_int
 from ..assembler import SheetRepairSpec
 from ..assembler import compact_skeleton as _compact_skeleton
 from ..cells import is_nullish
@@ -35,13 +36,9 @@ from ..wide import (
     try_extract_wide,
     try_extract_wide_from_matrix,
 )
-from ._assemble import (
-    _default_is_repairable,
-    _failure_details,
-    _language_section,
-    repair_with_spec,
-)
-from ._loop import _check_on_text, _check_positive_int, _check_timeout, _ensure_chat_client
+from ._assemble import repair_with_spec
+from ._loop import _check_on_text, _check_timeout, _ensure_chat_client
+from ._prompts import _default_is_repairable, _failure_details, _language_section
 from ._protocol import ChatClient
 
 DEFAULT_REPAIR_PROMPT = """\
@@ -80,6 +77,7 @@ ContextSection = Callable[
     [LongExcelConfig | WideExcelConfig, BaseException | str],
     str | None,
 ]
+ContextEntry = str | ContextSection
 
 
 @dataclass
@@ -230,7 +228,7 @@ class RepairPolicy:
     extra_instructions: str | None = None
     render_config: Callable[[LongExcelConfig | WideExcelConfig], str] = _render_config
     build_skeleton: Callable[[bytes, LongExcelConfig | WideExcelConfig], str] = _build_skeleton
-    context_sections: tuple[ContextSection, ...] = ()
+    context_sections: tuple[ContextEntry, ...] = ()
     is_repairable: Callable[[BaseException | str], bool] = _default_is_repairable
 
     def __post_init__(self) -> None:
@@ -244,8 +242,8 @@ class RepairPolicy:
             if not callable(getattr(self, name)):
                 raise TypeError(f"{name} must be callable")
         for section in self.context_sections:
-            if not callable(section):
-                raise TypeError("context_sections entries must be callable")
+            if not isinstance(section, str) and not callable(section):
+                raise TypeError("context_sections entries must be strings or callables")
 
 
 def _ensure_policy(policy: RepairPolicy | None) -> RepairPolicy:
@@ -283,7 +281,7 @@ def _policy_system_sections(
     if extras:
         sections.append("# Additional caller instructions\n" + "\n\n".join(extras))
     for section in policy.context_sections:
-        text = section(config, failure)
+        text = section if isinstance(section, str) else section(config, failure)
         if text is None:
             continue
         if not isinstance(text, str):
@@ -291,6 +289,46 @@ def _policy_system_sections(
         if text.strip():
             sections.append(text.strip())
     return sections
+
+
+def _validate_failure(failure: BaseException | str) -> None:
+    _failure_details(failure)
+
+
+class _WideRepairSession:
+    """Holds one cached PyXL workbook across wide repair replay rounds."""
+
+    def __init__(self, raw: bytes, config: WideExcelConfig, policy: RepairPolicy) -> None:
+        self._raw = raw
+        self._sheet = config.sheet
+        self._policy = policy
+        self._xl: PyXL | None = None
+
+    def load_if_default_skeleton(self) -> None:
+        if self._policy.build_skeleton is not _build_skeleton:
+            return
+        try:
+            self._xl = PyXL(file=io.BytesIO(self._raw), sheet=self._sheet)
+        except Exception as exc:
+            raise WorkbookReadError(
+                f"Failed to read workbook for repair skeleton: {type(exc).__name__}: {exc}"
+            ) from exc
+
+    def try_extract(self, raw_bytes: bytes, cfg: WideExcelConfig) -> tuple[list[dict], int]:
+        if self._xl is not None and cfg.sheet == self._sheet:
+            mat = build_clean_matrix(raw_bytes, config=cfg, xl=self._xl)
+            return try_extract_wide_from_matrix(mat, cfg)
+        return try_extract_wide(raw_bytes, cfg)
+
+    def build_skeleton(self, raw_bytes: bytes, cfg: WideExcelConfig) -> str:
+        if self._xl is not None and self._policy.build_skeleton is _build_skeleton:
+            return _compact_skeleton(build_clean_matrix(raw_bytes, config=cfg, xl=self._xl))
+        return self._policy.build_skeleton(raw_bytes, cfg)
+
+    def close(self) -> None:
+        if self._xl is not None:
+            xl, self._xl = self._xl, None
+            xl.close()
 
 
 async def repair_config(
@@ -313,16 +351,16 @@ async def repair_config(
     _ensure_chat_client(client)
     if not isinstance(config, (LongExcelConfig, WideExcelConfig)):
         raise TypeError(f"config must be LongExcelConfig or WideExcelConfig, got {type(config).__name__}")
-    _failure_details(failure)
-    max_rounds = _check_positive_int(max_rounds, "max_rounds")
-    max_tool_calls = _check_positive_int(
+    _validate_failure(failure)
+    max_rounds = validate_positive_int(max_rounds, "max_rounds")
+    max_tool_calls = validate_positive_int(
         max_rounds if max_tool_calls is None else max_tool_calls,
         "max_tool_calls",
     )
     timeout = _check_timeout(timeout)
     _check_on_text(on_text)
 
-    cached_wide_xl: PyXL | None = None
+    wide_session: _WideRepairSession | None = None
     try:
         skeleton_fn: Callable[[bytes, Any], str]
         if isinstance(config, LongExcelConfig):
@@ -333,34 +371,12 @@ async def repair_config(
             skeleton_fn = policy.build_skeleton
         else:
             is_long = False
-            wide_cfg = config
             override_schema = WideConfigOverride
             apply_override = apply_wide_override
-
-            def _load_wide_xl() -> PyXL:
-                try:
-                    return PyXL(file=io.BytesIO(raw), sheet=wide_cfg.sheet)
-                except Exception as exc:
-                    raise WorkbookReadError(
-                        f"Failed to read workbook for repair skeleton: {type(exc).__name__}: {exc}"
-                    ) from exc
-
-            if policy.build_skeleton is _build_skeleton:
-                cached_wide_xl = await asyncio.to_thread(_load_wide_xl)
-
-            def _try_wide_cached(raw_bytes: bytes, cfg: WideExcelConfig) -> tuple[list[dict], int]:
-                if cached_wide_xl is not None and cfg.sheet == wide_cfg.sheet:
-                    mat = build_clean_matrix(raw_bytes, config=cfg, xl=cached_wide_xl)
-                    return try_extract_wide_from_matrix(mat, cfg)
-                return try_extract_wide(raw_bytes, cfg)
-
-            def _cached_skeleton(raw_bytes: bytes, cfg: WideExcelConfig) -> str:
-                if cached_wide_xl is not None and policy.build_skeleton is _build_skeleton:
-                    return _compact_skeleton(build_clean_matrix(raw_bytes, config=cfg, xl=cached_wide_xl))
-                return policy.build_skeleton(raw_bytes, cfg)
-
-            try_fn = _try_wide_cached
-            skeleton_fn = _cached_skeleton
+            wide_session = _WideRepairSession(raw, config, policy)
+            await asyncio.to_thread(wide_session.load_if_default_skeleton)
+            try_fn = wide_session.try_extract
+            skeleton_fn = wide_session.build_skeleton
 
         spec = SheetRepairSpec(
             override_schema=override_schema,
@@ -401,11 +417,8 @@ async def repair_config(
             meta=repaired.meta,
         )
     finally:
-        if cached_wide_xl is not None:
-            try:
-                cached_wide_xl.close()
-            except Exception:
-                pass
+        if wide_session is not None:
+            wide_session.close()
 
 
 async def extract_with_repair(
@@ -447,4 +460,4 @@ async def extract_with_repair(
             meta = {"date_report": repaired.meta.model_dump()} if isinstance(repaired.meta, NormalizeReport) else {}
         else:
             meta = {"dynamic_columns": repaired.meta}
-        return ExtractionResult(rows=repaired.rows, via="llm_repair", meta=meta)
+        return ExtractionResult(rows=repaired.rows, via="llm_repair", meta=meta, override=repaired.override)

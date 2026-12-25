@@ -237,7 +237,7 @@ def preview_spec(
                     )
                 )
 
-        primary_key = spec.primary_id or spec.fields[0].key if isinstance(spec, WideSpec) else spec.fields[0].key
+        primary_key = (spec.primary_id or spec.fields[0].key) if isinstance(spec, WideSpec) else spec.fields[0].key
         if any(_is_total_row(row.get(primary_key)) for row in rows):
             issues.append(
                 PreviewIssue(

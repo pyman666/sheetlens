@@ -164,12 +164,13 @@ def test_row_fill_rgb_reads_column_b():
 def test_na_tokens_become_nan():
     wb = Workbook()
     ws = wb.active
-    ws.append(["h1", "h2", "h3"])
-    ws.append(["x", "#N/A", "#SPILL!"])
+    ws.append(["h1", "h2", "h3", "h4"])
+    ws.append(["x", "#N/A", "#SPILL!", " #VALUE! "])
     xl = PyXL(io.BytesIO(to_bytes(wb)), sheet=1)
     matrix = PyExcel(xl, config=ExcelConfig(header_config=HeaderConfig())).matrix
     assert isinstance(matrix[1, 1], float) and np.isnan(matrix[1, 1])
     assert isinstance(matrix[1, 2], float) and np.isnan(matrix[1, 2])
+    assert isinstance(matrix[1, 3], float) and np.isnan(matrix[1, 3])
     xl.close()
 
 
@@ -196,6 +197,17 @@ def test_pyxl_trims_trailing_empty_rows_and_supports_context_manager():
     with PyXL(to_bytes(wb_merge), sheet=1) as xl_m:
         assert xl_m.matrix_raw.shape == (3, 3)
         assert xl_m.matrix_filled[2, 2] == "group"
+
+    from sheetlens import WorkbookReadError
+
+    with pytest.raises(WorkbookReadError, match="max_rows"):
+        PyXL(raw, sheet=1, max_rows=100)
+    with pytest.raises(WorkbookReadError, match="max_cols"):
+        PyXL(raw, sheet=1, max_cols=10)
+    with pytest.raises(ValueError, match="max_rows"):
+        PyXL(raw, sheet=1, max_rows=0)
+    with pytest.raises(ValueError, match="max_cols"):
+        PyXL(raw, sheet=1, max_cols=True)
 
 
 def test_to_frame_supports_single_and_block_headers():

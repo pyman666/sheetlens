@@ -232,6 +232,7 @@ ExtractionResult(
     rows=[...],  # 普通 dict 列表；JSON 输出请用 model_dump(mode="json")
     via="python",  # 确定性路径；extract_with_repair 在修复成功后返回 "llm_repair"
     meta={...},  # long: date_report；wide: dynamic_columns
+    override=None,  # 仅 via="llm_repair" 时携带已校验的 ConfigOverride
 )
 ```
 
@@ -412,7 +413,7 @@ spec 是带 `layout` 判别字段的、经过校验的 JSON。顶层 `version` �
 | `header_row` | 清洗后矩阵（clean matrix）中的 1-based 表头行号，严格正整数，默认 `1` |
 | `data_start_row` | 清洗后矩阵中的 1-based 数据起始行；省略时默认为 `header_row + 1`；若提供则严格整数且必须大于 `header_row` |
 | `var_pattern` | 正则表达式，用于匹配非 id 表头单元格以发现动态值列；不能为空白，必须是合法正则 |
-| `block` | 可选多级表头映射：`维度名 -> 清洗后矩阵的 1-based 行号`。维度名不能为空白；行号必须在数据起始行之前 |
+| `block` | 可选多级表头映射：`维度名 -> 清洗后矩阵的 1-based 行号`。维度名不能为空白；行号必须互不相同且位于数据起始行之前；与字典键顺序无关，行号最大者自动作为叶子表头行 |
 | `var_header_rows` | 可选；把清洗后矩阵中指定行的表头文本用 `/` 拼成每个 `var_value`；列表非空，每个行号为严格正整数且位于数据起始行之前 |
 | `var_name` / `value_name` | 每条 `data` 项内部的 key，默认 `date` / `qty`；不能为空白，且两者必须不同 |
 | `primary_id` | 用作主 id 的字段 key；默认为 `fields[0].key`；必须匹配已声明的字段 key。主键列不能来自 `block` 维度 |
@@ -466,7 +467,7 @@ spec 是带 `layout` 判别字段的、经过校验的 JSON。顶层 `version` �
 
 ### 工作簿共通行为
 
-- 宽表 clean-matrix 管线用 `openpyxl(..., data_only=True)` 读取值；需要时把合并区域的值复制到所有子单元格（用于过滤和结构读取），并自动裁剪尾部全空行列。`PyXL` 支持 `close()` 与上下文管理器（`with PyXL(...) as xl:`）。
+- 宽表 clean-matrix 管线用 `openpyxl(..., data_only=True)` 读取值；需要时把合并区域的值复制到所有子单元格（用于过滤和结构读取），并自动裁剪尾部全空行列。`PyXL` 支持 `close()`、上下文管理器（`with PyXL(...) as xl:`）以及可选 `max_rows` / `max_cols` 维度上限保护；对外暴露上传接口的应用请在上传层限制文件字节大小。
 - 公式单元格依赖 Excel 保存的缓存值：在 `data_only=True` 下，没有缓存值的公式（如未经过 Excel 计算保存的程序生成文件）会读成 `None`；向 `preview_spec` 传 `check_formulas=True`（或 CLI 加 `--check-formulas`）可扫描并输出 `uncached_formula_cells` warning。
 - 支持声明式行列过滤：
   - `mode: "skip"` 丢弃命中的行/列，`mode: "use"` 只保留命中的行/列；
@@ -481,7 +482,7 @@ spec 是带 `layout` 判别字段的、经过校验的 JSON。顶层 `version` �
 
 ### 长表抽取
 
-1. 用 `pandas.read_excel` 按 `column_map` 读取声明的列，使用 pandas 0-based 坐标参数（`sheet_name`、`header` 等）。表头会自动去除首尾空白；长表抽取保留隐藏行，如需排除请在配置列或上游过滤中处理。
+1. 用 `pandas.read_excel` 按 `column_map` 读取声明的列，使用 pandas 0-based 坐标参数（`sheet_name`、`header` 等；仅支持单个整数 `header` 行，不支持 `header=None` 或多级 `header=[0, 1]`）。`pd_kwargs` 属于直接构造 `LongExcelConfig` 时的逃生口，自定义 `skiprows` / `names` 超出 `LongConfigOverride` 的标准 1-based `header_row` 修复坐标约定。表头会自动去除首尾空白；长表抽取保留隐藏行，如需排除请在配置列或上游过滤中处理。
 2. 自动检测重复配置列（覆盖普通表头、`names` 及整型/可迭代/callable `skiprows`），并区分字面量 `<col>.<N>` 与 pandas 自动去重后缀。常规成功路径只通过 `pandas.read_excel` 读取工作簿一次；仅在缺列、重复列或 `.N` 后缀校验时以 `openpyxl(..., read_only=True)` 重开表头行。
 3. 只使用确定性规则规范化日期列。
 4. 清理单元格：`NaN` / `NaT` / 空白字符串变为 `None`；输出行严格裁剪到已声明字段并经 `to_json_value` 归一化。
@@ -758,6 +759,7 @@ from sheetlens.llm import extract_with_repair
 
 result = await extract_with_repair(raw_workbook_bytes, config, client=chat)
 print(result.via)  # "python"（0 次模型调用）或 "llm_repair"
+print(result.override)  # 仅 llm_repair 时返回可重放的 ConfigOverride
 ```
 
 修复语义：

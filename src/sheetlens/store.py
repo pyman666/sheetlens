@@ -13,6 +13,7 @@ from typing import Any, Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from ._validation import validate_positive_int
 from .spec import LongSpec, WideSpec, parse_spec
 
 
@@ -58,11 +59,17 @@ class _ActivePointer:
 
 
 class FileConfigStore:
-    """Local JSON-file config store.
+    """Local JSON-file config store for single-process use.
 
     Each saved spec is an immutable numbered record. Activation atomically
     switches an ``active.json`` pointer via ``os.replace``; record files are
     never rewritten, so a crash cannot lose the previous active version.
+
+    Concurrency and recovery boundaries:
+    - Locking is thread-local (``threading.RLock``); concurrent writers across
+      multiple OS processes should use a database-backed ``ConfigStore``.
+    - If ``active.json`` is missing or corrupted, ``load()`` falls back to the
+      highest numbered record whose stored status is ``"active"``.
     """
 
     def __init__(self, root: str | Path):
@@ -78,9 +85,7 @@ class FileConfigStore:
 
     @staticmethod
     def _validate_version(version: int) -> int:
-        if isinstance(version, bool) or not isinstance(version, int) or version < 1:
-            raise ValueError(f"version must be a positive integer, got {version!r}")
-        return version
+        return validate_positive_int(version, "version")
 
     def _client_dir(self, client: str) -> Path:
         digest = hashlib.sha256(client.encode("utf-8")).hexdigest()[:24]
@@ -190,9 +195,11 @@ class FileConfigStore:
         if client_dir.exists():
             for path in client_dir.glob("v*.json"):
                 try:
-                    versions.append(int(path.stem[1:]))
+                    version = int(path.stem[1:])
                 except ValueError:
                     continue
+                if path == self._version_path(client_dir, version):
+                    versions.append(version)
         return max(versions, default=0) + 1
 
     def save(

@@ -14,8 +14,9 @@ from openpyxl.workbook.workbook import Workbook
 from openpyxl.worksheet.worksheet import Worksheet
 from pydantic import BaseModel, ConfigDict, Field
 
+from ._validation import validate_positive_int
 from .cells import is_nullish
-from .core import PyXL
+from .core import PyXL, _matrix_from_worksheet
 from .errors import ExtractionFailure, WorkbookReadError
 from .overrides import ConfigOverride
 
@@ -84,8 +85,10 @@ def workbook_sheet_overview(
     max_preview_chars: int = 300,
 ) -> str:
     """Render each sheet name and a short preview of its top rows using streaming reads."""
-    if isinstance(max_sheets, bool) or not isinstance(max_sheets, int) or max_sheets < 1:
-        raise ValueError(f"max_sheets must be a positive integer, got {max_sheets!r}")
+    validate_positive_int(max_sheets, "max_sheets")
+    validate_positive_int(max_rows, "max_rows")
+    validate_positive_int(max_cell_chars, "max_cell_chars")
+    validate_positive_int(max_preview_chars, "max_preview_chars")
     try:
         wb = load_workbook(io.BytesIO(raw), read_only=True, data_only=True)
     except Exception as exc:
@@ -109,27 +112,8 @@ def workbook_sheet_overview(
 
 def ws_to_matrix(ws: Worksheet) -> np.ndarray:
     """Convert an openpyxl worksheet into a trimmed rectangular object ndarray."""
-    kept_rows: list[tuple[object, ...]] = []
-    pending_empty = 0
-    n_cols = 0
-    for row in ws.iter_rows(values_only=True):
-        last_col = 0
-        for col_idx in range(len(row), 0, -1):
-            if row[col_idx - 1] is not None:
-                last_col = col_idx
-                break
-        if last_col > 0:
-            if pending_empty:
-                kept_rows.extend([()] * pending_empty)
-                pending_empty = 0
-            kept_rows.append(row[:last_col])
-            if last_col > n_cols:
-                n_cols = last_col
-        else:
-            pending_empty += 1
-    if not kept_rows or n_cols == 0:
-        return np.empty((0, 0), dtype=object)
-    return np.array([list(row) + [None] * (n_cols - len(row)) for row in kept_rows], dtype=object)
+    matrix, _ = _matrix_from_worksheet(ws, include_merged=False)
+    return matrix
 
 
 def _skeleton_text(value: Any, *, max_chars: int = 24) -> str | None:
@@ -197,12 +181,9 @@ def render_row_skeleton(
     max_hidden_items: int = 20,
 ) -> str:
     """Render a bounded row-by-row compact skeleton (leading id columns + preview slice)."""
-    if isinstance(max_rows, bool) or not isinstance(max_rows, int) or max_rows < 1:
-        raise ValueError(f"max_rows must be a positive integer, got {max_rows!r}")
-    if isinstance(max_cell_chars, bool) or not isinstance(max_cell_chars, int) or max_cell_chars < 1:
-        raise ValueError(f"max_cell_chars must be a positive integer, got {max_cell_chars!r}")
-    if isinstance(max_hidden_items, bool) or not isinstance(max_hidden_items, int) or max_hidden_items < 1:
-        raise ValueError(f"max_hidden_items must be a positive integer, got {max_hidden_items!r}")
+    validate_positive_int(max_rows, "max_rows")
+    validate_positive_int(max_cell_chars, "max_cell_chars")
+    validate_positive_int(max_hidden_items, "max_hidden_items")
     mat = xl.matrix_filled
     n_rows, n_cols = mat.shape
     id_cols = min(id_cols, n_cols)
@@ -263,7 +244,12 @@ class SheetRepairSpec:
 
 @dataclass
 class SheetSpec:
-    """Extraction contract for one sheet inside a multi-sheet workbook."""
+    """Extraction contract for one sheet inside a multi-sheet workbook.
+
+    ``parse(ws, acc, ctx)`` writes extracted fields into ``acc``. Keys starting
+    with ``"_"`` in ``acc`` are treated as internal scratch state and stripped
+    before validating ``output_schema``.
+    """
 
     name: str
     parse: Callable[[Worksheet, dict[str, Any], dict[str, Any]], None]
@@ -274,6 +260,19 @@ class SheetSpec:
     merge_repaired: Callable[[dict[str, Any], Any], None] | None = None
     repair_instructions: str = ""
     sheet_repair: bool = False
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.name, str) or not self.name.strip():
+            raise ValueError("SheetSpec.name must not be empty")
+        if self.build_repair_spec is not None and self.merge_repaired is None:
+            raise ValueError(f"SheetSpec {self.name!r} defines build_repair_spec without merge_repaired")
+        if self.sheet_repair and (
+            self.repair_config is None or self.build_repair_spec is None or self.merge_repaired is None
+        ):
+            raise ValueError(
+                f"SheetSpec {self.name!r} with sheet_repair=True requires "
+                "repair_config, build_repair_spec, and merge_repaired"
+            )
 
 
 @dataclass
@@ -341,6 +340,44 @@ def _match_all_sheets(
     return matches
 
 
+def _parse_sheet_step(
+    wb: Workbook,
+    spec: SheetSpec,
+    acc: dict[str, Any],
+    run_ctx: dict[str, Any],
+    *,
+    allow_repair: bool,
+) -> tuple[dict[str, str] | None, ExtractionFailure | None]:
+    """Run one SheetSpec step, returning ``(skipped_entry, repairable_failure)``."""
+    ws = find_sheet(wb, spec.name)
+    if ws is None:
+        if not spec.required:
+            return {"sheet": spec.name, "reason": "optional sheet not found"}, None
+        missing_err = ExtractionFailure(
+            f"Missing required sheet: {spec.name!r}; available: {wb.sheetnames}",
+            ctx={"required_sheet": spec.name, "sheets": list(wb.sheetnames)},
+            repairable=spec.sheet_repair,
+        )
+        if allow_repair and spec.sheet_repair and spec.build_repair_spec is not None and spec.repair_config is not None:
+            return None, missing_err
+        raise missing_err
+    try:
+        spec.parse(ws, acc, run_ctx)
+        return None, None
+    except ExtractionFailure as exc:
+        if not spec.required:
+            if allow_repair and not exc.repairable:
+                raise
+            return {"sheet": spec.name, "reason": exc.reason}, None
+        if allow_repair and exc.repairable and spec.build_repair_spec is not None and spec.repair_config is not None:
+            return None, exc
+        raise
+    except Exception as exc:
+        if not spec.required:
+            return {"sheet": spec.name, "reason": f"{type(exc).__name__}: {exc}"}, None
+        raise RuntimeError(f"Sheet {spec.name!r} extractor error: {type(exc).__name__}: {exc}") from exc
+
+
 def assemble_workbook(
     raw: bytes,
     sheet_specs: Sequence[SheetSpec],
@@ -350,7 +387,12 @@ def assemble_workbook(
     defaults: Mapping[str, Any] | None = None,
     on_event: Callable[[str, dict[str, Any]], None] | None = None,
 ) -> AssemblyResult:
-    """Deterministically extract multiple sheets and assemble them into ``output_schema``."""
+    """Deterministically extract multiple sheets and assemble them into ``output_schema``.
+
+    ``defaults`` fills keys that are missing, ``None``, or empty string in the
+    accumulated dict. Keys prefixed with ``"_"`` are stripped before validating
+    ``output_schema``.
+    """
     try:
         wb = load_workbook(io.BytesIO(raw), data_only=True)
     except Exception as exc:
@@ -365,37 +407,11 @@ def assemble_workbook(
             on_event("sheet_match", {"matches": sheet_matches})
 
         for spec in sheet_specs:
-            ws = find_sheet(wb, spec.name)
-            if ws is None:
-                if not spec.required:
-                    entry = {"sheet": spec.name, "reason": "optional sheet not found"}
-                    skipped.append(entry)
-                    if on_event is not None:
-                        on_event("sheet_skipped", entry)
-                    continue
-                raise ExtractionFailure(
-                    f"Missing required sheet: {spec.name!r}; available: {wb.sheetnames}",
-                    ctx={"required_sheet": spec.name, "sheets": list(wb.sheetnames)},
-                    repairable=spec.sheet_repair,
-                )
-            try:
-                spec.parse(ws, acc, run_ctx)
-            except ExtractionFailure as exc:
-                if not spec.required:
-                    entry = {"sheet": spec.name, "reason": exc.reason}
-                    skipped.append(entry)
-                    if on_event is not None:
-                        on_event("sheet_skipped", entry)
-                    continue
-                raise
-            except Exception as exc:
-                if not spec.required:
-                    entry = {"sheet": spec.name, "reason": f"{type(exc).__name__}: {exc}"}
-                    skipped.append(entry)
-                    if on_event is not None:
-                        on_event("sheet_skipped", entry)
-                    continue
-                raise RuntimeError(f"Sheet {spec.name!r} extractor error: {type(exc).__name__}: {exc}") from exc
+            skipped_entry, _ = _parse_sheet_step(wb, spec, acc, run_ctx, allow_repair=False)
+            if skipped_entry is not None:
+                skipped.append(skipped_entry)
+                if on_event is not None:
+                    on_event("sheet_skipped", skipped_entry)
 
         return _finalize_assembly(
             acc,

@@ -121,5 +121,11 @@ def test_file_config_store_rejects_invalid_versions_and_corrupt_records(tmp_path
 
     client_dir = next(root.iterdir())
     (client_dir / "v9999.json").write_text("{broken", encoding="utf-8")
+    (client_dir / "v50.json").write_text("{ignored-non-canonical", encoding="utf-8")
     assert store.load("demo", version=9999) is None
     assert [record.version for record in store.list("demo")] == [1]
+
+    # Non-canonical v50.json does not affect next version numbering; canonical v9999.json does.
+    (client_dir / "v9999.json").unlink()
+    nxt = store.save("demo", long_spec())
+    assert nxt.version == 2

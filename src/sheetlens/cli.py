@@ -133,7 +133,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         result = extract(raw, spec, label=args.label)
         _dump(result.model_dump(mode="json"), output=args.output)
         return 0
-    except (ExtractionError, OSError, ValueError, json.JSONDecodeError) as exc:
+    except (ExtractionError, OSError, ValueError) as exc:
         _write_stream(sys.stderr, json.dumps({"ok": False, **_error_payload(exc)}, ensure_ascii=False))
         return 2
 

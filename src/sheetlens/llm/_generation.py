@@ -9,22 +9,22 @@ from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
+from .._validation import validate_positive_int
 from ..dates import validate_date_format
 from ..errors import LLMGenerationError
 from ..preview import PreviewReport, preview_spec
 from ..spec import ConfigSpec, FieldBinding, LongSpec, WideSpec, check_label, validate_fields
-from ._assemble import _language_section
 from ._inspect import MAX_READ_ROWS, WorkbookInspector
 from ._loop import (
     ToolOutcome,
     _check_on_text,
-    _check_positive_int,
     _check_timeout,
     _ensure_chat_client,
     relax_structured_values,
     run_tool_loop,
     tool_definition,
 )
+from ._prompts import _language_section
 from ._protocol import ChatClient
 
 _PositiveInt = Annotated[int, Field(strict=True, ge=1)]
@@ -330,8 +330,8 @@ async def generate_spec(
     """
     _ensure_chat_client(client)
     label = check_label(label)
-    max_turns = _check_positive_int(max_turns, "max_turns")
-    max_tool_calls = _check_positive_int(max_tool_calls, "max_tool_calls")
+    max_turns = validate_positive_int(max_turns, "max_turns")
+    max_tool_calls = validate_positive_int(max_tool_calls, "max_tool_calls")
     timeout = _check_timeout(timeout)
     _check_on_text(on_text)
     if prose_language is not None:
@@ -439,8 +439,7 @@ async def generate_spec(
         if extra_instructions and extra_instructions.strip():
             system_sections.append("# Additional instructions\n" + extra_instructions.strip())
 
-        result: SpecGenerationResult
-        result, _ = await run_tool_loop(
+        result: SpecGenerationResult = await run_tool_loop(
             client=client,
             system_prompt="\n\n".join(system_sections),
             user_prompt=user_prompt,

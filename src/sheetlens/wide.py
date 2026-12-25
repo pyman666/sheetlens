@@ -17,6 +17,7 @@ import numpy as np
 from pydantic import Field, field_validator
 
 from ._mapping import rename_mapping, validate_mapping
+from ._validation import validate_block_rows, validate_sheet_selector
 from .cells import _py_scalar, header_text, is_nullish, to_id_value, to_json_value, to_number
 from .core import ExcelConfig, FilterBlock, FilterConfig, HeaderConfig, PyExcel, PyXL
 from .dates import parse_cell_date
@@ -57,11 +58,7 @@ class WideConfigOverride(ConfigOverride):
     @field_validator("block")
     @classmethod
     def _validate_block(cls, value: dict[str, int] | None) -> dict[str, int] | None:
-        if value is not None:
-            for name in value:
-                if not name.strip():
-                    raise ValueError("block dimension names must not be empty")
-        return value
+        return validate_block_rows(value)
 
     @field_validator("var_pattern")
     @classmethod
@@ -142,6 +139,8 @@ class WideExcelConfig:
     read_hidden: bool = False
 
     def __post_init__(self) -> None:
+        if not isinstance(self.excel_config, ExcelConfig):
+            raise TypeError(f"excel_config must be ExcelConfig, got {type(self.excel_config).__name__}")
         if not self.label.strip():
             raise ValueError("label must not be empty")
         validate_mapping(self.id_map, what="id_map")
@@ -179,12 +178,7 @@ class WideExcelConfig:
                     raise ValueError(f"var_header_rows elements must be >=1 ints, got {self.var_header_rows!r}")
                 if row > header.rows:
                     raise ValueError(f"var_header_rows contains {row}, exceeding header rows {header.rows}")
-        if isinstance(self.sheet, bool) or not isinstance(self.sheet, (int, str)):
-            raise ValueError(f"sheet must be a 1-based index or sheet name, got {self.sheet!r}")
-        if isinstance(self.sheet, int) and self.sheet < 1:
-            raise ValueError("sheet index must be a 1-based positive integer")
-        if isinstance(self.sheet, str) and not self.sheet.strip():
-            raise ValueError("sheet name must not be empty")
+        validate_sheet_selector(self.sheet)
 
 
 def apply_wide_override(config: WideExcelConfig, override: ConfigOverride) -> WideExcelConfig:
@@ -194,67 +188,14 @@ def apply_wide_override(config: WideExcelConfig, override: ConfigOverride) -> Wi
 
     fields_set = override.model_fields_set
     header_config = config.excel_config.header_config
-    header_changed = (
+    changes: dict[str, Any] = {}
+    excel_changes: dict[str, Any] = {}
+
+    if (
         (override.header_rows is not None and override.header_rows != header_config.rows)
         or (override.header_row is not None and override.header_row != header_config.row)
         or ("block" in fields_set and override.block != header_config.block)
-    )
-    new_col_filter = _rebuild_filter(
-        config.excel_config.col_filter,
-        before=override.col_filter_before,
-        after=override.col_filter_after,
-        blocks=override.col_filter_blocks,
-        fields_set=fields_set,
-        prefix="col_filter",
-    )
-    col_changed = new_col_filter != config.excel_config.col_filter
-
-    new_row_filter = _rebuild_filter(
-        config.excel_config.row_filter,
-        before=override.row_filter_before,
-        after=override.row_filter_after,
-        blocks=override.row_filter_blocks,
-        fields_set=fields_set,
-        prefix="row_filter",
-    )
-    row_changed = new_row_filter != config.excel_config.row_filter
-
-    rename: dict[str, str] = {}
-    new_id_map: dict[str, str] | None = None
-    if override.id_rename is not None:
-        rename = dict(override.id_rename)
-        new_id_map = rename_mapping(config.id_map, rename, what="id_map")
-    id_changed = new_id_map is not None and new_id_map != config.id_map
-    var_pattern_changed = override.var_pattern is not None and override.var_pattern != config.var_pattern
-    var_header_rows_changed = "var_header_rows" in fields_set and override.var_header_rows != config.var_header_rows
-    read_hidden_changed = override.read_hidden is not None and override.read_hidden != config.read_hidden
-    if not any(
-        (
-            header_changed,
-            col_changed,
-            row_changed,
-            id_changed,
-            var_pattern_changed,
-            var_header_rows_changed,
-            read_hidden_changed,
-        )
     ):
-        raise ValueError("WideConfigOverride must change at least one effective field")
-
-    kw: dict[str, Any] = {}
-    if var_pattern_changed:
-        kw["var_pattern"] = override.var_pattern
-    if var_header_rows_changed:
-        kw["var_header_rows"] = override.var_header_rows
-    if read_hidden_changed:
-        kw["read_hidden"] = override.read_hidden
-    if id_changed and new_id_map is not None:
-        kw["id_map"] = new_id_map
-        if config.primary_id and config.primary_id in rename:
-            kw["primary_id"] = rename[config.primary_id]
-
-    excel_kw: dict[str, Any] = {}
-    if header_changed:
         hc_kw: dict[str, Any] = {
             "rows": override.header_rows if override.header_rows is not None else header_config.rows,
             "row": override.header_row if override.header_row is not None else header_config.row,
@@ -264,15 +205,50 @@ def apply_wide_override(config: WideExcelConfig, override: ConfigOverride) -> Wi
                 hc_kw["block"] = override.block
         elif header_config.block is not None:
             hc_kw["block"] = header_config.block
-        excel_kw["header_config"] = HeaderConfig(**hc_kw)
-    if col_changed:
-        excel_kw["col_filter"] = new_col_filter
-    if row_changed:
-        excel_kw["row_filter"] = new_row_filter
-    if excel_kw:
-        new_excel = config.excel_config.model_copy(update=excel_kw)
-        return replace(config, excel_config=new_excel, **kw)
-    return replace(config, **kw)
+        excel_changes["header_config"] = HeaderConfig(**hc_kw)
+
+    new_col_filter = _rebuild_filter(
+        config.excel_config.col_filter,
+        before=override.col_filter_before,
+        after=override.col_filter_after,
+        blocks=override.col_filter_blocks,
+        fields_set=fields_set,
+        prefix="col_filter",
+    )
+    if new_col_filter != config.excel_config.col_filter:
+        excel_changes["col_filter"] = new_col_filter
+
+    new_row_filter = _rebuild_filter(
+        config.excel_config.row_filter,
+        before=override.row_filter_before,
+        after=override.row_filter_after,
+        blocks=override.row_filter_blocks,
+        fields_set=fields_set,
+        prefix="row_filter",
+    )
+    if new_row_filter != config.excel_config.row_filter:
+        excel_changes["row_filter"] = new_row_filter
+
+    if override.id_rename is not None:
+        rename = dict(override.id_rename)
+        new_id_map = rename_mapping(config.id_map, rename, what="id_map")
+        if new_id_map != config.id_map:
+            changes["id_map"] = new_id_map
+            if config.primary_id and config.primary_id in rename:
+                changes["primary_id"] = rename[config.primary_id]
+    if override.var_pattern is not None and override.var_pattern != config.var_pattern:
+        changes["var_pattern"] = override.var_pattern
+    if "var_header_rows" in fields_set and override.var_header_rows != config.var_header_rows:
+        changes["var_header_rows"] = override.var_header_rows
+    if override.read_hidden is not None and override.read_hidden != config.read_hidden:
+        changes["read_hidden"] = override.read_hidden
+
+    if not changes and not excel_changes:
+        raise ValueError("WideConfigOverride must change at least one effective field")
+
+    if excel_changes:
+        changes["excel_config"] = config.excel_config.model_copy(update=excel_changes)
+    return replace(config, **changes)
 
 
 def build_clean_matrix(
@@ -391,6 +367,46 @@ class _WideExtractionStats:
     serial_headers: int = 0
 
 
+def _extract_leaf_headers(
+    matrix: np.ndarray,
+    header_config: HeaderConfig,
+    header_row: int,
+    id_col_set: set[str],
+) -> tuple[list[str | None], list[bool], list[tuple[str, ...]] | None, dict[str, int]]:
+    """Extract normalized leaf headers, serial flags, and optional block metadata."""
+    n_rows = matrix.shape[0]
+    leaf_serial_flags: list[bool] = []
+    if not header_config.block:
+        leaf_headers: list[str | None] = []
+        for value in matrix[header_row - 1]:
+            text, is_serial = _wide_header_text(value, id_cols=id_col_set)
+            leaf_headers.append(text)
+            leaf_serial_flags.append(is_serial)
+        return leaf_headers, leaf_serial_flags, None, {}
+
+    ordered_block = sorted(header_config.block.items(), key=lambda kv: kv[1])
+    names, block_rows = zip(*ordered_block, strict=True)
+    for br in block_rows:
+        if br > n_rows:
+            raise ExtractionFailure(f"Configured block row {br} exceeds clean matrix row count {n_rows}")
+    level_idx = {name.strip(): i for i, name in enumerate(names)}
+    arrays: list[list[str]] = []
+    last_idx = len(block_rows) - 1
+    for idx, br in enumerate(block_rows):
+        if idx == last_idx:
+            row_vals: list[str] = []
+            for v in matrix[br - 1]:
+                text, is_serial = _wide_header_text(v, id_cols=id_col_set)
+                row_vals.append(text or "")
+                leaf_serial_flags.append(is_serial)
+            arrays.append(row_vals)
+        else:
+            arrays.append([header_text(v) or "" for v in matrix[br - 1]])
+    block_cols = list(zip(*arrays, strict=True))
+    leaf_headers = [col[-1] or None for col in block_cols]
+    return leaf_headers, leaf_serial_flags, block_cols, level_idx
+
+
 def _resolve_wide_header(
     matrix: np.ndarray,
     config: WideExcelConfig,
@@ -403,35 +419,9 @@ def _resolve_wide_header(
     primary_stripped = (config.primary_id or "").strip()
     id_col_set = set(normalized_id_map)
 
-    block_cols: list[tuple[str, ...]] | None = None
-    level_idx: dict[str, int] = {}
-    leaf_serial_flags: list[bool] = []
-    if header_config.block:
-        names, block_rows = zip(*header_config.block.items(), strict=True)
-        for br in block_rows:
-            if br > n_rows:
-                raise ExtractionFailure(f"Configured block row {br} exceeds clean matrix row count {n_rows}")
-        level_idx = {name.strip(): i for i, name in enumerate(names)}
-        arrays: list[list[str]] = []
-        last_idx = len(block_rows) - 1
-        for idx, br in enumerate(block_rows):
-            if idx == last_idx:
-                row_vals: list[str] = []
-                for v in matrix[br - 1]:
-                    text, is_serial = _wide_header_text(v, id_cols=id_col_set)
-                    row_vals.append(text or "")
-                    leaf_serial_flags.append(is_serial)
-                arrays.append(row_vals)
-            else:
-                arrays.append([header_text(v) or "" for v in matrix[br - 1]])
-        block_cols = list(zip(*arrays, strict=True))
-        leaf_headers: list[str | None] = [col[-1] or None for col in block_cols]
-    else:
-        leaf_headers = []
-        for value in matrix[header_row - 1]:
-            text, is_serial = _wide_header_text(value, id_cols=id_col_set)
-            leaf_headers.append(text)
-            leaf_serial_flags.append(is_serial)
+    leaf_headers, leaf_serial_flags, block_cols, level_idx = _extract_leaf_headers(
+        matrix, header_config, header_row, id_col_set
+    )
 
     inline_id_keys = [key for key in normalized_id_map if key not in level_idx]
     leaf_counts = Counter(h for h in leaf_headers if h is not None)

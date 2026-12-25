@@ -241,6 +241,7 @@ def test_extract_with_repair_only_calls_llm_after_deterministic_failure():
     direct = asyncio.run(extract_with_repair(raw, good, client=untouched))
     assert untouched.calls == 0
     assert direct.via == "python"
+    assert direct.override is None
     assert direct.rows == extract_long(raw, good).rows
     assert direct.meta == extract_long(raw, good).meta
 
@@ -257,6 +258,9 @@ def test_extract_with_repair_only_calls_llm_after_deterministic_failure():
     )
     repaired = asyncio.run(extract_with_repair(raw, bad, client=client, max_rounds=1))
     assert repaired.via == "llm_repair"
+    assert repaired.override == LongConfigOverride(reason="move header to row 2", header_row=2)
+    assert repaired.model_dump(mode="json")["override"]["header_row"] == 2
+    assert apply_long_override(bad, repaired.override).header_row == 2
     assert repaired.rows == direct.rows
     assert repaired.meta["date_report"]["parsed_rows"] == 4
     assert len(client.calls) == 1
@@ -288,6 +292,10 @@ def test_extract_with_repair_wide_returns_dynamic_column_meta():
     )
     result = asyncio.run(extract_with_repair(raw, bad, client=client, max_rounds=1))
     assert result.via == "llm_repair"
+    assert result.override == WideConfigOverride(
+        reason="restore the ISO date regex", var_pattern=r"^20\d{2}-\d{2}-\d{2}$"
+    )
+    assert result.model_dump(mode="json")["override"]["var_pattern"] == r"^20\d{2}-\d{2}-\d{2}$"
     assert result.rows == extract_wide(raw, good).rows
     assert result.meta == {"dynamic_columns": 3}
 
@@ -425,7 +433,10 @@ def test_repair_policy_controls_prompt_language_and_context():
         extra_instructions="Always mention hidden rows.",
         render_config=lambda config: "CUSTOM CONFIG",
         build_skeleton=lambda raw, config: "CUSTOM SKELETON",
-        context_sections=(lambda config, failure: "# Memory\nRemember the template.",),
+        context_sections=(
+            lambda config, failure: "# Memory\nRemember the template.",
+            "# Static Note\nKeep row 2 as header.",
+        ),
     )
     result = asyncio.run(repair_config(raw, bad, "simulated failure", client=client, policy=policy))
     assert result.rows == extract_long(raw, result.config).rows
@@ -435,6 +446,7 @@ def test_repair_policy_controls_prompt_language_and_context():
     assert "Always mention hidden rows." in system_prompt
     assert "CUSTOM CONFIG" in system_prompt
     assert "# Memory" in system_prompt
+    assert "# Static Note" in system_prompt
     user_prompt = client.calls[0]["messages"][1]["content"]
     assert "CUSTOM SKELETON" in user_prompt
 
@@ -610,4 +622,31 @@ def test_repair_short_circuits_on_non_repairable_failure_during_replay():
     with pytest.raises(ExtractionFailure, match="Duplicate id values") as fatal_exc:
         asyncio.run(repair_config(raw, bad, initial_exc.value, client=client, max_rounds=3))
     assert fatal_exc.value.repairable is False
+    assert len(client.calls) == 1
+
+
+def test_repair_with_spec_aborts_immediately_on_workbook_read_error():
+    from sheetlens import SheetRepairSpec
+    from sheetlens.llm import repair_with_spec
+
+    def _boom_try(raw_bytes: bytes, cfg):
+        raise WorkbookReadError("corrupt sheet during replay")
+
+    spec = SheetRepairSpec(
+        override_schema=LongConfigOverride,
+        apply_override=apply_long_override,
+        try_path=_boom_try,
+        render_config=lambda c: "cfg",
+        system_prompt="fix config",
+        build_skeleton=lambda r, c: "R01 | A",
+    )
+    cfg = compile_config("demo", long_spec())
+    client = ScriptedChatClient(
+        [
+            tool_response(call("apply_config_override", {"reason": "try row 3", "header_row": 3})),
+            tool_response(call("apply_config_override", {"reason": "never reached", "header_row": 4})),
+        ]
+    )
+    with pytest.raises(WorkbookReadError, match="corrupt sheet during replay"):
+        asyncio.run(repair_with_spec(b"", cfg, "initial failure", spec, client=client, max_rounds=3))
     assert len(client.calls) == 1

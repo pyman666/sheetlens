@@ -146,6 +146,11 @@ def test_assemble_workbook_deterministic_and_optional_skip():
     )
     assert res_empty.model["note"] == "filled-empty"
 
+    with pytest.raises(ValueError, match="merge_repaired"):
+        SheetSpec(name="S", parse=_parse_meta, build_repair_spec=lambda c, ctx: c)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="sheet_repair"):
+        SheetSpec(name="S", parse=_parse_meta, sheet_repair=True)
+
 
 def test_assemble_with_repair_fixes_drifted_sheet():
     raw = _multi_sheet_bytes(header_row=2)
@@ -327,6 +332,10 @@ def test_open_sheet_and_workbook_overview():
     assert "'S3'" in capped_overview
     assert "'S4'" not in capped_overview
     assert "... (+6 more sheets)" in capped_overview
+
+    for kwargs in ({"max_sheets": 0}, {"max_rows": 0}, {"max_cell_chars": 0}, {"max_preview_chars": 0}):
+        with pytest.raises(ValueError):
+            workbook_sheet_overview(raw, **kwargs)
 
 
 def test_custom_extract_python_first_fallback_and_feedback():

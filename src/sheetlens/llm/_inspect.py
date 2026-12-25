@@ -10,6 +10,7 @@ from typing import Any, Literal
 import numpy as np
 from openpyxl import load_workbook
 
+from .._validation import validate_sheet_selector
 from ..cells import is_nullish
 from ..core import (
     ExcelConfig,
@@ -119,14 +120,11 @@ class WorkbookInspector:
                 pass
 
     def _select_sheet(self, sheet: int | str) -> str:
-        if isinstance(sheet, bool) or not isinstance(sheet, (int, str)):
-            raise ValueError("sheet must be a 1-based index or a sheet name")
+        validate_sheet_selector(sheet)
         if isinstance(sheet, int):
             if not 1 <= sheet <= len(self._sheet_names):
                 raise ValueError(f"sheet index {sheet} is out of range (1-based, {len(self._sheet_names)} sheets)")
             return self._sheet_names[sheet - 1]
-        if not sheet.strip():
-            raise ValueError("sheet name must not be blank")
         if sheet not in self._sheet_names:
             raise ValueError(f"sheet {sheet!r} does not exist; available: {self._sheet_names}")
         return sheet

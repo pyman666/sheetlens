@@ -17,7 +17,9 @@ from openpyxl.workbook.workbook import Workbook
 from openpyxl.worksheet.worksheet import Worksheet
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from .cells import EXCEL_ERRORS, header_text, is_nullish
+from ._validation import validate_block_rows, validate_positive_int, validate_sheet_selector
+from .cells import header_text, is_excel_error, is_nullish
+from .errors import WorkbookReadError
 
 
 class FilterBlock(BaseModel):
@@ -102,11 +104,7 @@ class HeaderConfig(BaseModel):
     @field_validator("block")
     @classmethod
     def _validate_block(cls, value: dict[str, int] | None) -> dict[str, int] | None:
-        if value is not None:
-            for name in value:
-                if not name.strip():
-                    raise ValueError("block dimension names must not be empty")
-        return value
+        return validate_block_rows(value)
 
 
 class ExcelConfig(BaseModel):
@@ -119,13 +117,83 @@ class ExcelConfig(BaseModel):
     header_config: HeaderConfig = Field(default_factory=lambda: HeaderConfig(rows=1, row=1, block=None))
 
 
-NA = EXCEL_ERRORS
-
-
 def _to_stream(file: bytes | bytearray | BinaryIO | str) -> BinaryIO | str:
     if isinstance(file, (bytes, bytearray)):
         return io.BytesIO(file)
     return file
+
+
+def _matrix_from_worksheet(
+    ws: Worksheet,
+    *,
+    include_merged: bool = False,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Read a worksheet into a trimmed object ndarray and optional active merged bounds."""
+    scan_rows = ws.max_row
+    scan_cols = ws.max_column
+    raw_cells = getattr(ws, "_cells", None)
+    if isinstance(raw_cells, dict) and raw_cells:
+        first_key, first_cell = next(iter(raw_cells.items()))
+        if isinstance(first_key, tuple) and len(first_key) == 2 and hasattr(first_cell, "value"):
+            non_empty_r = 0
+            non_empty_c = 0
+            for (r_idx, c_idx), cell in raw_cells.items():
+                if cell.value is not None:
+                    if r_idx > non_empty_r:
+                        non_empty_r = r_idx
+                    if c_idx > non_empty_c:
+                        non_empty_c = c_idx
+            scan_rows = non_empty_r
+            scan_cols = non_empty_c
+
+    kept_rows: list[tuple[object, ...]] = []
+    pending_empty = 0
+    max_non_empty_col = 0
+    if scan_rows > 0 and scan_cols > 0:
+        for row in ws.iter_rows(
+            min_row=1,
+            max_row=scan_rows,
+            min_col=1,
+            max_col=scan_cols,
+            values_only=True,
+        ):
+            last_col = 0
+            for col_idx in range(len(row), 0, -1):
+                if row[col_idx - 1] is not None:
+                    last_col = col_idx
+                    break
+            if last_col > 0:
+                if pending_empty:
+                    kept_rows.extend([()] * pending_empty)
+                    pending_empty = 0
+                kept_rows.append(row[:last_col])
+                if last_col > max_non_empty_col:
+                    max_non_empty_col = last_col
+            else:
+                pending_empty += 1
+
+    final_rows = len(kept_rows)
+    final_cols = max_non_empty_col
+    active_bounds: list[tuple[int, int, int, int]] = []
+    if include_merged:
+        for rng in ws.merged_cells.ranges:
+            c1, r1, c2, r2 = rng.bounds
+            if r1 <= len(kept_rows) and c1 <= len(kept_rows[r1 - 1]) and kept_rows[r1 - 1][c1 - 1] is not None:
+                active_bounds.append((c1, r1, c2, r2))
+                if r2 > final_rows:
+                    final_rows = r2
+                if c2 > final_cols:
+                    final_cols = c2
+
+    if final_rows == 0 or final_cols == 0:
+        return np.empty((0, 0), dtype=object), np.empty((0, 4), dtype=int)
+
+    if final_rows > len(kept_rows):
+        kept_rows.extend([()] * (final_rows - len(kept_rows)))
+    padded = [list(row) + [None] * (final_cols - len(row)) for row in kept_rows]
+    matrix = np.array(padded, dtype=object)
+    bounds = np.array(active_bounds, dtype=int) if active_bounds else np.empty((0, 4), dtype=int)
+    return matrix, bounds
 
 
 def worksheet_hidden_rows_1b(ws: Worksheet, *, max_row: int | None = None) -> set[int]:
@@ -185,9 +253,14 @@ class PyXL:
         sheet: int | str = 1,
         *,
         workbook: Workbook | None = None,
+        max_rows: int | None = None,
+        max_cols: int | None = None,
     ):
-        if isinstance(sheet, bool) or not isinstance(sheet, (int, str)):
-            raise ValueError(f"sheet must be a 1-based index or sheet name, got {sheet!r}")
+        validate_sheet_selector(sheet)
+        if max_rows is not None:
+            validate_positive_int(max_rows, "max_rows")
+        if max_cols is not None:
+            validate_positive_int(max_cols, "max_cols")
         if workbook is not None and file is not None:
             raise ValueError("Pass either file or workbook to PyXL, not both")
         self._owns_workbook: bool = workbook is None
@@ -209,55 +282,18 @@ class PyXL:
                     raise ValueError(f"sheet_index={sheet} out of range (1-based, {n} sheets)")
                 self.ws = self.wb.worksheets[sheet - 1]
 
-            kept_rows: list[tuple[object, ...]] = []
-            pending_empty = 0
-            max_non_empty_col = 0
-            for row in self.ws.iter_rows(
-                min_row=1,
-                max_row=self.ws.max_row,
-                min_col=1,
-                max_col=self.ws.max_column,
-                values_only=True,
-            ):
-                last_col = 0
-                for col_idx in range(len(row), 0, -1):
-                    if row[col_idx - 1] is not None:
-                        last_col = col_idx
-                        break
-                if last_col > 0:
-                    if pending_empty:
-                        kept_rows.extend([()] * pending_empty)
-                        pending_empty = 0
-                    kept_rows.append(row[:last_col])
-                    if last_col > max_non_empty_col:
-                        max_non_empty_col = last_col
-                else:
-                    pending_empty += 1
-
-            ranges = list(self.ws.merged_cells.ranges)
-            final_rows = len(kept_rows)
-            final_cols = max_non_empty_col
-            active_bounds: list[tuple[int, int, int, int]] = []
-            for rng in ranges:
-                c1, r1, c2, r2 = rng.bounds
-                if r1 <= len(kept_rows) and c1 <= len(kept_rows[r1 - 1]) and kept_rows[r1 - 1][c1 - 1] is not None:
-                    active_bounds.append((c1, r1, c2, r2))
-                    if r2 > final_rows:
-                        final_rows = r2
-                    if c2 > final_cols:
-                        final_cols = c2
-
-            if final_rows == 0 or final_cols == 0:
-                self.matrix_raw: np.ndarray = np.empty((0, 0), dtype=object)
-                self.merged_bounds = np.empty((0, 4), dtype=int)
-            else:
-                if final_rows > len(kept_rows):
-                    kept_rows.extend([()] * (final_rows - len(kept_rows)))
-                padded = [list(row) + [None] * (final_cols - len(row)) for row in kept_rows]
-                self.matrix_raw = np.array(padded, dtype=object)
-                self.merged_bounds = (
-                    np.array(active_bounds, dtype=int) if active_bounds else np.empty((0, 4), dtype=int)
+            if max_rows is not None and self.ws.max_row > max_rows:
+                raise WorkbookReadError(
+                    f"Sheet {self.ws.title!r} has {self.ws.max_row} rows, exceeding max_rows={max_rows}",
+                    ctx={"sheet": self.ws.title, "rows": self.ws.max_row, "max_rows": max_rows},
                 )
+            if max_cols is not None and self.ws.max_column > max_cols:
+                raise WorkbookReadError(
+                    f"Sheet {self.ws.title!r} has {self.ws.max_column} columns, exceeding max_cols={max_cols}",
+                    ctx={"sheet": self.ws.title, "columns": self.ws.max_column, "max_cols": max_cols},
+                )
+
+            self.matrix_raw, self.merged_bounds = _matrix_from_worksheet(self.ws, include_merged=True)
         except Exception:
             self.close()
             raise
@@ -306,9 +342,11 @@ class PyXL:
     def row_fill_rgb_1b(self) -> dict[int, str | None]:
         """1-based row number -> solid fill RGB of column B, or None."""
         ws = self.ws
+        raw_cells = getattr(ws, "_cells", None)
         out: dict[int, str | None] = {}
         for r in range(1, self.matrix_raw.shape[0] + 1):
-            fill = ws.cell(r, 2).fill
+            cell = raw_cells.get((r, 2)) if isinstance(raw_cells, dict) else ws.cell(r, 2)
+            fill = getattr(cell, "fill", None) if cell is not None else None
             rgb = None
             if fill is not None and fill.patternType == "solid":
                 try:
@@ -346,7 +384,9 @@ class PyExcel:
 
         mat = mat[np.ix_(row_idx, col_idx)]
         if mat.size:
-            mat[np.isin(mat, list(NA))] = np.nan
+            mask = np.frompyfunc(is_excel_error, 1, 1)(mat).astype(bool)
+            if mask.any():
+                mat[mask] = np.nan
         return mat
 
     def to_frame(self) -> pd.DataFrame:
@@ -358,7 +398,8 @@ class PyExcel:
         if not cfg.block:
             df.columns = [header_text(v) or "" for v in self.matrix[cfg.row - 1]]
         else:
-            names, rows = zip(*cfg.block.items(), strict=True)
+            ordered = sorted(cfg.block.items(), key=lambda kv: kv[1])
+            names, rows = zip(*ordered, strict=True)
             arrays = [[header_text(v) or "" for v in self.matrix[i - 1]] for i in rows]
             df.columns = pd.MultiIndex.from_arrays(arrays, names=names)
         return df
